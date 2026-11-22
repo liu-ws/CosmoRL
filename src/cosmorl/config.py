@@ -4,37 +4,77 @@ from __future__ import annotations
 
 import json
 import tomllib
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from math import ceil, exp, isfinite, log
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 DeviceType = Literal["auto", "cpu", "cuda"]
+_ConfigT = TypeVar("_ConfigT")
 
 
-def _is_strict_int(value: Any) -> bool:
+def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _require_positive_int(value: Any, name: str, *, minimum: int = 1) -> None:
-    if not _is_strict_int(value) or value < minimum:
-        raise ValueError(f"{name} must be an integer >= {minimum}, got {value!r}.")
+def _is_finite_number(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and isfinite(value)
 
 
-def _require_positive_float(value: Any, name: str) -> None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value <= 0:
-        raise ValueError(f"{name} must be a finite positive number, got {value!r}.")
+def _require_int(value: Any, name: str, *, minimum: int | None = None) -> None:
+    if not _is_int(value) or (minimum is not None and value < minimum):
+        bound = f" >= {minimum}" if minimum is not None else ""
+        raise ValueError(f"{name} must be an integer{bound}, got {value!r}.")
 
 
-def _require_non_negative_float(value: Any, name: str) -> None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value < 0:
-        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}.")
+def _require_float(value: Any, name: str, *, positive: bool = False, non_negative: bool = False) -> None:
+    if not _is_finite_number(value):
+        raise ValueError(f"{name} must be a finite number, got {value!r}.")
+    if positive and value <= 0:
+        raise ValueError(f"{name} must be positive, got {value!r}.")
+    if non_negative and value < 0:
+        raise ValueError(f"{name} must be non-negative, got {value!r}.")
+
+
+def _require_bool(value: Any, name: str) -> None:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a bool, got {value!r}.")
+
+
+def _require_path_str(value: Any, name: str, *, allow_none: bool = False) -> None:
+    if value is None and allow_none:
+        return
+    if not isinstance(value, str) or not value.strip():
+        suffix = " or omitted" if allow_none else ""
+        raise ValueError(f"{name} must be a non-empty path string{suffix}, got {value!r}.")
+
+
+def _require_scale_bounds(a_initial: Any, a_final: Any, section: str) -> None:
+    if not (
+        _is_finite_number(a_initial)
+        and _is_finite_number(a_final)
+        and 0.0 < a_initial < a_final <= 1.0
+    ):
+        raise ValueError(f"{section} requires 0 < a_initial < a_final <= 1.")
 
 
 def _check_unknown_keys(section: str, data: dict[str, Any], allowed: set[str]) -> None:
     unknown = sorted(set(data) - allowed)
     if unknown:
         raise ValueError(f"Unknown key(s) in [{section}]: {', '.join(unknown)}.")
+
+
+def _extract_section(raw: dict[str, Any], name: str, schema: type[_ConfigT]) -> dict[str, Any]:
+    value = raw.get(name, {})
+    if not isinstance(value, dict):
+        raise ValueError(f"Section [{name}] must be a table/mapping.")
+    allowed = {item.name for item in fields(schema)}  # type: ignore[arg-type]
+    _check_unknown_keys(name, value, allowed)
+    return dict(value)
+
+
+def _fmt_bool(flag: bool) -> str:
+    return "true" if flag else "false"
 
 
 @dataclass(frozen=True)
@@ -47,7 +87,7 @@ class RuntimeConfig:
     def __post_init__(self) -> None:
         if self.device not in ("auto", "cpu", "cuda"):
             raise ValueError(f"runtime.device must be 'auto', 'cpu', or 'cuda', got {self.device!r}.")
-        _require_positive_int(self.threads, "runtime.threads")
+        _require_int(self.threads, "runtime.threads", minimum=1)
 
 
 @dataclass(frozen=True)
@@ -61,12 +101,11 @@ class CosmologyConfig:
     scalar_index: float = 0.965
 
     def __post_init__(self) -> None:
-        _require_positive_float(self.h, "cosmology.h")
-        _require_positive_float(self.omega_b, "cosmology.omega_b")
-        _require_positive_float(self.omega_cdm, "cosmology.omega_cdm")
-        _require_positive_float(self.scalar_amplitude, "cosmology.scalar_amplitude")
-        if isinstance(self.scalar_index, bool) or not isinstance(self.scalar_index, (int, float)) or not isfinite(self.scalar_index):
-            raise ValueError(f"cosmology.scalar_index must be finite, got {self.scalar_index!r}.")
+        _require_float(self.h, "cosmology.h", positive=True)
+        _require_float(self.omega_b, "cosmology.omega_b", positive=True)
+        _require_float(self.omega_cdm, "cosmology.omega_cdm", positive=True)
+        _require_float(self.scalar_amplitude, "cosmology.scalar_amplitude", positive=True)
+        _require_float(self.scalar_index, "cosmology.scalar_index")
 
 
 @dataclass(frozen=True)
@@ -83,22 +122,19 @@ class SimulationConfig:
     output_path: str | None = None
 
     def __post_init__(self) -> None:
-        _require_positive_int(self.grid_size, "simulation.grid_size", minimum=2)
+        _require_int(self.grid_size, "simulation.grid_size", minimum=2)
         resolved_particles = self.grid_size if self.particle_size is None else self.particle_size
-        _require_positive_int(resolved_particles, "simulation.particle_size", minimum=3)
+        _require_int(resolved_particles, "simulation.particle_size", minimum=3)
         object.__setattr__(self, "particle_size", resolved_particles)
-        _require_positive_float(self.box_mpc, "simulation.box_mpc")
-        if not (isfinite(self.a_initial) and isfinite(self.a_final) and 0 < self.a_initial < self.a_final <= 1.0):
-            raise ValueError("simulation requires 0 < a_initial < a_final <= 1.")
-        _require_positive_int(self.steps, "simulation.steps")
-        if not _is_strict_int(self.seed):
-            raise ValueError(f"simulation.seed must be an integer, got {self.seed!r}.")
-        if self.output_path is not None and not isinstance(self.output_path, str):
-            raise ValueError("simulation.output_path must be a string path or omitted.")
+        _require_float(self.box_mpc, "simulation.box_mpc", positive=True)
+        _require_scale_bounds(self.a_initial, self.a_final, "simulation")
+        _require_int(self.steps, "simulation.steps", minimum=1)
+        _require_int(self.seed, "simulation.seed")
+        _require_path_str(self.output_path, "simulation.output_path", allow_none=True)
 
     @property
     def resolved_particle_size(self) -> int:
-        return self.grid_size if self.particle_size is None else self.particle_size
+        return self.particle_size  # type: ignore[return-value]
 
     def to_mesh_dict(self) -> dict[str, Any]:
         """Serialize box/grid geometry stored inside simulation and policy checkpoints."""
@@ -112,7 +148,7 @@ class SimulationConfig:
 
 @dataclass(frozen=True)
 class EnvironmentConfig:
-    """Fixed-budget adaptive time-stepping MDP specification."""
+    """Adaptive time-stepping settings with a hard budget or per-step cost."""
 
     a_initial: float = 0.05
     a_final: float = 1.0
@@ -122,39 +158,55 @@ class EnvironmentConfig:
     density_scale: float = 1e-6
     power_scale: float = 1e-6
     reward_every: int | None = None
+    normalize_inputs: bool = False
+    step_cost: float | None = None
+    max_steps: int = 120
+    progress_reward: float = 0.0
 
     def __post_init__(self) -> None:
-        if not (isfinite(self.a_initial) and isfinite(self.a_final) and 0 < self.a_initial < self.a_final <= 1.0):
-            raise ValueError("environment requires 0 < a_initial < a_final <= 1.")
+        _require_scale_bounds(self.a_initial, self.a_final, "environment")
         actions_tuple = tuple(float(step) for step in self.actions)
-        object.__setattr__(self, "actions", actions_tuple)
-        if not actions_tuple or any(not isfinite(step) or step <= 0 for step in actions_tuple):
+        if not actions_tuple or any(not _is_finite_number(step) or step <= 0 for step in actions_tuple):
             raise ValueError("environment.actions must be a non-empty sequence of positive numbers.")
-        _require_positive_int(self.budget, "environment.budget")
-        if self.minimum_steps(self.a_initial) > self.budget:
-            raise ValueError("The PM budget cannot reach a_final even using the largest time step.")
-        resolved_ref = 4 * self.budget if self.reference_steps is None else self.reference_steps
-        _require_positive_int(resolved_ref, "environment.reference_steps")
-        if resolved_ref <= self.budget:
-            raise ValueError("environment.reference_steps must be strictly greater than environment.budget.")
+        object.__setattr__(self, "actions", actions_tuple)
+
+        _require_int(self.budget, "environment.budget", minimum=1)
+        _require_int(self.max_steps, "environment.max_steps", minimum=1)
+        if self.step_cost is not None:
+            _require_float(self.step_cost, "environment.step_cost", non_negative=True)
+        _require_float(self.progress_reward, "environment.progress_reward", non_negative=True)
+        if self.minimum_steps(self.a_initial) > self.step_limit:
+            raise ValueError("The PM step limit cannot reach a_final even using the largest time step.")
+
+        resolved_ref = 4 * self.step_limit if self.reference_steps is None else self.reference_steps
+        _require_int(resolved_ref, "environment.reference_steps", minimum=1)
+        if resolved_ref <= self.step_limit:
+            raise ValueError("environment.reference_steps must be strictly greater than the PM step limit.")
         object.__setattr__(self, "reference_steps", resolved_ref)
-        _require_positive_float(self.density_scale, "environment.density_scale")
-        _require_positive_float(self.power_scale, "environment.power_scale")
+
+        _require_float(self.density_scale, "environment.density_scale", positive=True)
+        _require_float(self.power_scale, "environment.power_scale", positive=True)
         if self.reward_every is not None:
-            _require_positive_int(self.reward_every, "environment.reward_every")
+            _require_int(self.reward_every, "environment.reward_every", minimum=1)
+        _require_bool(self.normalize_inputs, "environment.normalize_inputs")
+
+    @property
+    def step_limit(self) -> int:
+        return self.budget if self.step_cost is None else self.max_steps
 
     def minimum_steps(self, a: float) -> int:
         """Minimum number of remaining KDK steps required to reach a_final."""
         return ceil(log(self.a_final / a) / max(self.actions) - 1e-10)
 
     def legal_targets(self, a: float, remaining: int) -> tuple[float | None, ...]:
-        """Return legal next scale factors for each action under the remaining budget."""
+        """Return legal target scale factors under the hard budget or soft step cost."""
         interval = log(self.a_final / a)
         legal: list[float | None] = []
         seen: set[float] = set()
         for step_size in self.actions:
             target = self.a_final if step_size >= interval - 1e-12 else a * exp(step_size)
-            if target in seen or target <= a or self.minimum_steps(target) >= remaining:
+            too_expensive = self.step_cost is None and self.minimum_steps(target) >= remaining
+            if target in seen or target <= a or too_expensive:
                 legal.append(None)
             else:
                 legal.append(target)
@@ -171,16 +223,23 @@ class PolicyConfig:
     conv_layers: int = 2
     residual: bool = False
     hidden_dim: int = 32
+    layer_normalization: bool = False
+    head_hidden_dims: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
-        _require_positive_int(self.channels, "policy.channels")
-        _require_positive_int(self.kernel_size, "policy.kernel_size")
+        _require_int(self.channels, "policy.channels", minimum=1)
+        _require_int(self.kernel_size, "policy.kernel_size", minimum=1)
         if self.kernel_size % 2 == 0:
             raise ValueError(f"policy.kernel_size must be an odd integer, got {self.kernel_size!r}.")
-        _require_positive_int(self.conv_layers, "policy.conv_layers")
-        if not isinstance(self.residual, bool):
-            raise ValueError(f"policy.residual must be a bool, got {self.residual!r}.")
-        _require_positive_int(self.hidden_dim, "policy.hidden_dim")
+        _require_int(self.conv_layers, "policy.conv_layers", minimum=1)
+        _require_bool(self.residual, "policy.residual")
+        _require_bool(self.layer_normalization, "policy.layer_normalization")
+        _require_int(self.hidden_dim, "policy.hidden_dim", minimum=1)
+        if not isinstance(self.head_hidden_dims, (list, tuple)):
+            raise ValueError("policy.head_hidden_dims must be an array of positive integers.")
+        for width in self.head_hidden_dims:
+            _require_int(width, "policy.head_hidden_dims entry", minimum=1)
+        object.__setattr__(self, "head_hidden_dims", tuple(self.head_hidden_dims))
 
 
 @dataclass(frozen=True)
@@ -195,17 +254,19 @@ class PPOConfig:
     entropy_coef: float = 0.01
     gae_lambda: float = 0.95
     max_grad_norm: float = 0.5
+    decision_steps_only: bool = True
 
     def __post_init__(self) -> None:
-        _require_positive_float(self.learning_rate, "ppo.learning_rate")
-        _require_positive_int(self.epochs, "ppo.epochs")
-        _require_positive_int(self.minibatch_size, "ppo.minibatch_size")
-        _require_positive_float(self.clip_ratio, "ppo.clip_ratio")
-        _require_non_negative_float(self.value_coef, "ppo.value_coef")
-        _require_non_negative_float(self.entropy_coef, "ppo.entropy_coef")
-        if not (0.0 <= self.gae_lambda <= 1.0):
+        _require_float(self.learning_rate, "ppo.learning_rate", positive=True)
+        _require_int(self.epochs, "ppo.epochs", minimum=1)
+        _require_int(self.minibatch_size, "ppo.minibatch_size", minimum=1)
+        _require_float(self.clip_ratio, "ppo.clip_ratio", positive=True)
+        _require_float(self.value_coef, "ppo.value_coef", non_negative=True)
+        _require_float(self.entropy_coef, "ppo.entropy_coef", non_negative=True)
+        if not (_is_finite_number(self.gae_lambda) and 0.0 <= self.gae_lambda <= 1.0):
             raise ValueError(f"ppo.gae_lambda must be in [0, 1], got {self.gae_lambda!r}.")
-        _require_positive_float(self.max_grad_norm, "ppo.max_grad_norm")
+        _require_float(self.max_grad_norm, "ppo.max_grad_norm", positive=True)
+        _require_bool(self.decision_steps_only, "ppo.decision_steps_only")
 
 
 @dataclass(frozen=True)
@@ -216,14 +277,18 @@ class TrainingConfig:
     updates: int = 2
     episodes_per_update: int = 2
     output_path: str = "outputs/policy.pt"
+    attempts_per_seed: int = 1
+    offload_observations: bool = False
 
     def __post_init__(self) -> None:
-        if not _is_strict_int(self.seed):
-            raise ValueError(f"training.seed must be an integer, got {self.seed!r}.")
-        _require_positive_int(self.updates, "training.updates")
-        _require_positive_int(self.episodes_per_update, "training.episodes_per_update")
-        if not isinstance(self.output_path, str) or not self.output_path.strip():
-            raise ValueError("training.output_path must be a non-empty path string.")
+        _require_int(self.seed, "training.seed")
+        _require_int(self.updates, "training.updates", minimum=1)
+        _require_int(self.episodes_per_update, "training.episodes_per_update", minimum=1)
+        _require_int(self.attempts_per_seed, "training.attempts_per_seed", minimum=1)
+        if self.episodes_per_update % self.attempts_per_seed:
+            raise ValueError("training.episodes_per_update must be divisible by training.attempts_per_seed.")
+        _require_bool(self.offload_observations, "training.offload_observations")
+        _require_path_str(self.output_path, "training.output_path")
 
 
 @dataclass(frozen=True)
@@ -233,13 +298,14 @@ class EvaluationConfig:
     checkpoint_path: str = "outputs/policy.pt"
     seed: int | None = None
     episodes: int = 2
+    output_path: str | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.checkpoint_path, str) or not self.checkpoint_path.strip():
-            raise ValueError("evaluation.checkpoint_path must be a non-empty path string.")
-        if self.seed is not None and not _is_strict_int(self.seed):
-            raise ValueError(f"evaluation.seed must be an integer or omitted, got {self.seed!r}.")
-        _require_positive_int(self.episodes, "evaluation.episodes")
+        _require_path_str(self.checkpoint_path, "evaluation.checkpoint_path")
+        if self.seed is not None:
+            _require_int(self.seed, "evaluation.seed")
+        _require_int(self.episodes, "evaluation.episodes", minimum=1)
+        _require_path_str(self.output_path, "evaluation.output_path", allow_none=True)
 
 
 @dataclass(frozen=True)
@@ -260,81 +326,39 @@ class ExperimentConfig:
         """Build and validate an ExperimentConfig from a nested dictionary."""
         if not isinstance(raw, dict):
             raise ValueError("Configuration root must be a table/mapping.")
-        allowed_sections = {
-            "runtime",
-            "cosmology",
-            "simulation",
-            "environment",
-            "policy",
-            "ppo",
-            "training",
-            "evaluation",
+
+        section_schemas: dict[str, type[Any]] = {
+            "runtime": RuntimeConfig,
+            "cosmology": CosmologyConfig,
+            "simulation": SimulationConfig,
+            "environment": EnvironmentConfig,
+            "policy": PolicyConfig,
+            "ppo": PPOConfig,
+            "training": TrainingConfig,
+            "evaluation": EvaluationConfig,
         }
-        _check_unknown_keys("root", raw, allowed_sections)
+        _check_unknown_keys("root", raw, set(section_schemas))
 
-        def section(name: str, allowed: set[str]) -> dict[str, Any]:
-            value = raw.get(name, {})
-            if not isinstance(value, dict):
-                raise ValueError(f"Section [{name}] must be a table/mapping.")
-            _check_unknown_keys(name, value, allowed)
-            return dict(value)
-
-        runtime_data = section("runtime", {"device", "threads"})
-        cosmology_data = section("cosmology", {"h", "omega_b", "omega_cdm", "scalar_amplitude", "scalar_index"})
-        sim_data = section(
-            "simulation",
-            {"grid_size", "particle_size", "box_mpc", "a_initial", "a_final", "steps", "seed", "output_path"},
-        )
-        env_data = section(
-            "environment",
-            {
-                "a_initial",
-                "a_final",
-                "budget",
-                "reference_steps",
-                "actions",
-                "density_scale",
-                "power_scale",
-                "reward_every",
-            },
-        )
-        policy_data = section("policy", {"channels", "kernel_size", "conv_layers", "residual", "hidden_dim"})
-        ppo_data = section(
-            "ppo",
-            {
-                "learning_rate",
-                "epochs",
-                "minibatch_size",
-                "clip_ratio",
-                "value_coef",
-                "entropy_coef",
-                "gae_lambda",
-                "max_grad_norm",
-            },
-        )
-        train_data = section("training", {"seed", "updates", "episodes_per_update", "output_path"})
-        eval_data = section("evaluation", {"checkpoint_path", "seed", "episodes"})
-
+        parsed = {name: _extract_section(raw, name, schema) for name, schema in section_schemas.items()}
+        env_data = parsed["environment"]
         if env_data.get("reward_every") == "terminal":
             env_data["reward_every"] = None
 
-        simulation = SimulationConfig(**sim_data)
+        simulation = SimulationConfig(**parsed["simulation"])
         env_data.setdefault("a_initial", simulation.a_initial)
         env_data.setdefault("a_final", simulation.a_final)
         if env_data["a_initial"] != simulation.a_initial or env_data["a_final"] != simulation.a_final:
-            raise ValueError(
-                "simulation and environment must share the same a_initial and a_final bounds."
-            )
+            raise ValueError("simulation and environment must share the same a_initial and a_final bounds.")
 
         return cls(
-            runtime=RuntimeConfig(**runtime_data),
-            cosmology=CosmologyConfig(**cosmology_data),
+            runtime=RuntimeConfig(**parsed["runtime"]),
+            cosmology=CosmologyConfig(**parsed["cosmology"]),
             simulation=simulation,
             environment=EnvironmentConfig(**env_data),
-            policy=PolicyConfig(**policy_data),
-            ppo=PPOConfig(**ppo_data),
-            training=TrainingConfig(**train_data),
-            evaluation=EvaluationConfig(**eval_data),
+            policy=PolicyConfig(**parsed["policy"]),
+            ppo=PPOConfig(**parsed["ppo"]),
+            training=TrainingConfig(**parsed["training"]),
+            evaluation=EvaluationConfig(**parsed["evaluation"]),
         )
 
     @classmethod
@@ -362,22 +386,41 @@ class ExperimentConfig:
 
     def to_toml(self) -> str:
         """Render a readable, self-documented TOML representation."""
+        env = self.environment
+        sim = self.simulation
+        pol = self.policy
+        ppo = self.ppo
+        trn = self.training
+        evl = self.evaluation
+        cos = self.cosmology
+
         reward_line = (
             'reward_every = "terminal"  # "terminal" for terminal-only reward, or positive integer N'
-            if self.environment.reward_every is None
-            else f"reward_every = {self.environment.reward_every}"
+            if env.reward_every is None
+            else f"reward_every = {env.reward_every}"
         )
         sim_output_line = (
             '# output_path = "outputs/snapshot.pt"'
-            if self.simulation.output_path is None
-            else f'output_path = "{self.simulation.output_path}"'
+            if sim.output_path is None
+            else f'output_path = "{sim.output_path}"'
         )
         eval_seed_line = (
             "# seed = 0  # omit to continue from checkpoint next_seed"
-            if self.evaluation.seed is None
-            else f"seed = {self.evaluation.seed}"
+            if evl.seed is None
+            else f"seed = {evl.seed}"
         )
-        actions_literal = ", ".join(f"{step:g}" for step in self.environment.actions)
+        step_cost_line = (
+            "# step_cost = 0.0002  # set to use a soft cost and max_steps"
+            if env.step_cost is None
+            else f"step_cost = {env.step_cost:g}"
+        )
+        eval_output_line = (
+            '# output_path = "outputs/evaluation.csv"'
+            if evl.output_path is None
+            else f'output_path = "{evl.output_path}"'
+        )
+        actions_literal = ", ".join(f"{step:g}" for step in env.actions)
+
         return "\n".join(
             [
                 "# CosmoRL experiment configuration",
@@ -387,57 +430,67 @@ class ExperimentConfig:
                 f"threads = {self.runtime.threads}",
                 "",
                 "[cosmology]",
-                f"h = {self.cosmology.h:g}",
-                f"omega_b = {self.cosmology.omega_b:g}",
-                f"omega_cdm = {self.cosmology.omega_cdm:g}",
-                f"scalar_amplitude = {self.cosmology.scalar_amplitude:g}",
-                f"scalar_index = {self.cosmology.scalar_index:g}",
+                f"h = {cos.h:g}",
+                f"omega_b = {cos.omega_b:g}",
+                f"omega_cdm = {cos.omega_cdm:g}",
+                f"scalar_amplitude = {cos.scalar_amplitude:g}",
+                f"scalar_index = {cos.scalar_index:g}",
                 "",
                 "[simulation]",
-                f"grid_size = {self.simulation.grid_size}",
-                f"particle_size = {self.simulation.resolved_particle_size}",
-                f"box_mpc = {self.simulation.box_mpc:g}",
-                f"a_initial = {self.simulation.a_initial:g}",
-                f"a_final = {self.simulation.a_final:g}",
-                f"steps = {self.simulation.steps}",
-                f"seed = {self.simulation.seed}",
+                f"grid_size = {sim.grid_size}",
+                f"particle_size = {sim.resolved_particle_size}",
+                f"box_mpc = {sim.box_mpc:g}",
+                f"a_initial = {sim.a_initial:g}",
+                f"a_final = {sim.a_final:g}",
+                f"steps = {sim.steps}",
+                f"seed = {sim.seed}",
                 sim_output_line,
                 "",
                 "[environment]",
-                f"budget = {self.environment.budget}",
-                f"reference_steps = {self.environment.reference_steps}",
+                f"budget = {env.budget}",
+                f"reference_steps = {env.reference_steps}",
                 f"actions = [{actions_literal}]",
-                f"density_scale = {self.environment.density_scale:g}",
-                f"power_scale = {self.environment.power_scale:g}",
+                f"density_scale = {env.density_scale:g}",
+                f"power_scale = {env.power_scale:g}",
+                f"normalize_inputs = {_fmt_bool(env.normalize_inputs)}",
+                step_cost_line,
+                f"max_steps = {env.max_steps}",
+                f"progress_reward = {env.progress_reward:g}",
                 reward_line,
                 "",
                 "[policy]",
-                f"channels = {self.policy.channels}",
-                f"kernel_size = {self.policy.kernel_size}",
-                f"conv_layers = {self.policy.conv_layers}",
-                f"residual = {'true' if self.policy.residual else 'false'}",
-                f"hidden_dim = {self.policy.hidden_dim}",
+                f"channels = {pol.channels}",
+                f"kernel_size = {pol.kernel_size}",
+                f"conv_layers = {pol.conv_layers}",
+                f"residual = {_fmt_bool(pol.residual)}",
+                f"layer_normalization = {_fmt_bool(pol.layer_normalization)}",
+                f"hidden_dim = {pol.hidden_dim}",
+                f"head_hidden_dims = {list(pol.head_hidden_dims)}",
                 "",
                 "[ppo]",
-                f"learning_rate = {self.ppo.learning_rate:g}",
-                f"epochs = {self.ppo.epochs}",
-                f"minibatch_size = {self.ppo.minibatch_size}",
-                f"clip_ratio = {self.ppo.clip_ratio:g}",
-                f"value_coef = {self.ppo.value_coef:g}",
-                f"entropy_coef = {self.ppo.entropy_coef:g}",
-                f"gae_lambda = {self.ppo.gae_lambda:g}",
-                f"max_grad_norm = {self.ppo.max_grad_norm:g}",
+                f"learning_rate = {ppo.learning_rate:g}",
+                f"epochs = {ppo.epochs}",
+                f"minibatch_size = {ppo.minibatch_size}",
+                f"clip_ratio = {ppo.clip_ratio:g}",
+                f"value_coef = {ppo.value_coef:g}",
+                f"entropy_coef = {ppo.entropy_coef:g}",
+                f"gae_lambda = {ppo.gae_lambda:g}",
+                f"max_grad_norm = {ppo.max_grad_norm:g}",
+                f"decision_steps_only = {_fmt_bool(ppo.decision_steps_only)}",
                 "",
                 "[training]",
-                f"seed = {self.training.seed}",
-                f"updates = {self.training.updates}",
-                f"episodes_per_update = {self.training.episodes_per_update}",
-                f'output_path = "{self.training.output_path}"',
+                f"seed = {trn.seed}",
+                f"updates = {trn.updates}",
+                f"episodes_per_update = {trn.episodes_per_update}",
+                f"attempts_per_seed = {trn.attempts_per_seed}",
+                f"offload_observations = {_fmt_bool(trn.offload_observations)}",
+                f'output_path = "{trn.output_path}"',
                 "",
                 "[evaluation]",
-                f'checkpoint_path = "{self.evaluation.checkpoint_path}"',
+                f'checkpoint_path = "{evl.checkpoint_path}"',
                 eval_seed_line,
-                f"episodes = {self.evaluation.episodes}",
+                f"episodes = {evl.episodes}",
+                eval_output_line,
                 "",
             ]
         )

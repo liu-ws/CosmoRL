@@ -88,7 +88,7 @@ class PeriodicMesh:
 
     def grid_force(self, delta: Tensor) -> Tensor:
         """Solve the periodic Poisson equation in Fourier space for the dimensionless grid force."""
-        delta_hat = torch.fft.rfftn(delta, dim=(-3, -2, -1))
+        delta_hat = torch.fft.rfftn(delta.contiguous(), dim=(-3, -2, -1))
         return torch.fft.irfftn(self.force_kernel * delta_hat, s=self.shape, dim=(-3, -2, -1))
 
     def interpolate(self, grid: Tensor, stencil: CICStencil) -> Tensor:

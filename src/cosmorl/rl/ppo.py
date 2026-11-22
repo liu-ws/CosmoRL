@@ -34,6 +34,21 @@ class Rollout:
     advantages: Tensor
     returns: Tensor
     reward: float
+    late_free_steps: int = 0
+    successful: bool = True
+
+
+def _collate_observations(
+    observations: list[Observation],
+    indices: Tensor,
+    device: torch.device,
+) -> tuple[Tensor, Tensor, Tensor]:
+    batch = [observations[i] for i in indices.tolist()]
+    return (
+        torch.stack([obs.fields for obs in batch]).to(device),
+        torch.stack([obs.scalars for obs in batch]).to(device),
+        torch.stack([obs.action_mask for obs in batch]).to(device),
+    )
 
 
 @torch.no_grad()
@@ -43,6 +58,7 @@ def collect_episode(
     seed: int,
     *,
     gae_lambda: float = 0.95,
+    offload_observations: bool = False,
 ) -> Rollout:
     """Roll out one full episode and compute GAE advantages and value targets."""
     observations: list[Observation] = []
@@ -56,7 +72,12 @@ def collect_episode(
         distribution, value = policy.act(observation)
         action = distribution.sample()
         transition = environment.step(int(action.item()))
-        observations.append(observation)
+        if offload_observations:
+            observations.append(
+                Observation(observation.fields.cpu(), observation.scalars.cpu(), observation.action_mask.cpu())
+            )
+        else:
+            observations.append(observation)
         actions.append(action)
         log_probabilities.append(distribution.log_prob(action))
         values.append(value)
@@ -72,6 +93,8 @@ def collect_episode(
         advantages=advantages,
         returns=advantages + value_tensor,
         reward=sum(rewards),
+        late_free_steps=environment.late_free_steps,
+        successful=transition.errors is not None,
     )
 
 
@@ -88,7 +111,13 @@ def update_policy(
     old_log_prob = torch.cat([rollout.log_probabilities for rollout in rollouts])
     advantages = torch.cat([rollout.advantages for rollout in rollouts])
     returns = torch.cat([rollout.returns for rollout in rollouts])
-    advantages = (advantages - advantages.mean()) / advantages.std(correction=0).clamp_min(1e-8)
+
+    decision_steps = torch.ones(len(observations), dtype=torch.bool, device="cpu")
+    if ppo.decision_steps_only:
+        decision_steps = (torch.stack([obs.action_mask for obs in observations]).sum(dim=-1) > 1).cpu()
+    if not ppo.decision_steps_only or decision_steps.sum().item() > 1:
+        selected = advantages[decision_steps.to(advantages.device)]
+        advantages = (advantages - selected.mean()) / selected.std(correction=0).clamp_min(1e-8)
 
     clip_low = 1.0 - ppo.clip_ratio
     clip_high = 1.0 + ppo.clip_ratio
@@ -96,26 +125,21 @@ def update_policy(
 
     for _ in range(ppo.epochs):
         for indices in torch.randperm(len(observations)).split(ppo.minibatch_size):
-            fields, scalars, masks = [], [], []
-            for index in indices.tolist():
-                saved = observations[index]
-                fields.append(saved.fields)
-                scalars.append(saved.scalars)
-                masks.append(saved.action_mask)
-
-            distribution, values = policy(
-                torch.stack(fields),
-                torch.stack(scalars),
-                torch.stack(masks),
-            )
-            ratios = (distribution.log_prob(actions[indices]) - old_log_prob[indices]).exp()
-            batch_adv = advantages[indices]
-            actor_loss = -torch.minimum(
-                ratios * batch_adv,
-                ratios.clamp(clip_low, clip_high) * batch_adv,
-            ).mean()
+            fields, scalars, masks = _collate_observations(observations, indices, actions.device)
+            distribution, values = policy(fields, scalars, masks)
             critic_loss = (values - returns[indices]).square().mean()
-            loss = actor_loss + ppo.value_coef * critic_loss - ppo.entropy_coef * distribution.entropy().mean()
+            loss = ppo.value_coef * critic_loss
+
+            selected = decision_steps[indices]
+            if selected.any():
+                selected = selected.to(actions.device)
+                ratios = (distribution.log_prob(actions[indices]) - old_log_prob[indices])[selected].exp()
+                batch_adv = advantages[indices][selected]
+                actor_loss = -torch.minimum(
+                    ratios * batch_adv,
+                    ratios.clamp(clip_low, clip_high) * batch_adv,
+                ).mean()
+                loss = loss + actor_loss - ppo.entropy_coef * distribution.entropy()[selected].mean()
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()

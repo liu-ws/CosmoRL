@@ -16,29 +16,35 @@ scalar_amplitude = 2.1e-9
 scalar_index = 0.965
 
 [simulation]
-grid_size = 16       # 每轴力网格数 N
-particle_size = 16   # 每轴粒子数（粒子总数 N_p = particle_size^3）
+grid_size = 160      # 每轴力网格数 N
+particle_size = 160  # 每轴粒子数（粒子总数为 4,096,000）
 box_mpc = 100.0      # 共动盒长 L (Mpc)
 a_initial = 0.05     # 初始尺度因子 a_i
 a_final = 1.0        # 终止尺度因子 a_f
-steps = 64           # 固定步长模拟步数（在 ln a 上均匀分布）
+steps = 600          # 在 ln(a) 上等步长推进，Δln(a) ≈ 0.004992887
 seed = 0             # 初始场随机种子
 # output_path = "outputs/snapshot.pt"
 
 [environment]
-budget = 48                            # 允许新增的 PM 步数预算 B
-reference_steps = 192                  # 参考解固定步数（需大于 budget）
-actions = [0.01, 0.02, 0.04, 0.08]     # 离散候选步长 Δln(a)
-density_scale = 1e-6                   # 密度场误差尺度 τ_δ
-power_scale = 1e-6                     # 功率谱误差尺度 τ_P
-reward_every = "terminal"              # "terminal"（仅终局）或正整数 N
+budget = 48                                  # 允许新增的 PM 步数预算 B
+reference_steps = 600                        # 固定步长参考解的步数
+actions = [0.005, 0.01, 0.02, 0.04, 0.08]    # 离散候选步长 Δln(a)
+density_scale = 1e-6                         # 密度场误差尺度 τ_δ
+power_scale = 1e-6                           # 功率谱误差尺度 τ_P
+normalize_inputs = true                      # 按训练参考轨迹的 RMS 归一化观测
+# step_cost = 0.0002                         # 设置后使用软步数成本
+max_steps = 120                              # 软成本模式的终止上限
+progress_reward = 0.0                        # 完成整个演化区间时的累计推进奖励
+reward_every = "terminal"                    # "terminal"（仅终局）或正整数 N
 
 [policy]
 channels = 8         # 隐藏特征通道数
 kernel_size = 3      # 等变三维卷积核宽度（须为正奇数）
 conv_layers = 2      # 等变卷积层数
-residual = false     # 是否从第 2 层起启用残差连接
+residual = true      # 从第 2 层起启用残差连接
+layer_normalization = false  # 第 2 层及以后卷积前做等变 RMS 归一化
 hidden_dim = 32      # 共享 MLP 隐藏层维度
+head_hidden_dims = [64, 64, 32, 32, 16, 16]  # Actor 和 Critic 各自的隐藏层宽度，空数组为单层线性头
 
 [ppo]
 learning_rate = 3e-4
@@ -49,14 +55,18 @@ value_coef = 0.5
 entropy_coef = 0.01
 gae_lambda = 0.95
 max_grad_norm = 0.5
+decision_steps_only = true
 
 [training]
 seed = 0
 updates = 2
 episodes_per_update = 2
+attempts_per_seed = 1
+offload_observations = false
 output_path = "outputs/policy.pt"
 
 [evaluation]
 checkpoint_path = "outputs/policy.pt"
 # seed = 4           # 省略则自动从训练检查点记录的 next_seed 开始
 episodes = 2
+# output_path = "outputs/evaluation.csv"

@@ -10,7 +10,30 @@ from torch.distributions import Categorical
 from torch.nn import functional as F
 
 from ..config import PolicyConfig
-from .environment import Observation
+from .environment import OBSERVATION_SCALARS, Observation
+
+_SPATIAL_DIMS = (1, 2, 3)
+
+
+def _normalize_rms(field: Tensor) -> Tensor:
+    # Pool all spatial and representation components, never the channel axis.
+    axes = tuple(range(1, field.ndim - 1))
+    return field * (field.square().mean(dim=axes, keepdim=True) + 1e-8).rsqrt()
+
+
+def _vector_statistics(vector: Tensor) -> tuple[Tensor, Tensor]:
+    magnitude = torch.linalg.vector_norm(vector, dim=-2)
+    return magnitude.square().mean(dim=_SPATIAL_DIMS), magnitude.amax(dim=_SPATIAL_DIMS)
+
+
+def _build_head(input_dim: int, hidden_dims: tuple[int, ...], output_dim: int) -> nn.Module:
+    if not hidden_dims:
+        return nn.Linear(input_dim, output_dim)
+    layers: list[nn.Module] = []
+    for width in hidden_dims:
+        layers.extend((nn.Linear(input_dim, width), nn.Tanh()))
+        input_dim = width
+    return nn.Sequential(*layers, nn.Linear(input_dim, output_dim))
 
 
 class EquivariantConv3d(nn.Module):
@@ -90,8 +113,7 @@ class EquivariantConv3d(nn.Module):
             radial = (weights @ self.radial_basis).index_select(-1, self.radius_index) * self.normalization
             return radial[..., None, None, :] * geometry
 
-        scalar = term("scalar")
-        scalar_row = [scalar, term("divergence", self.direction[None, :, :])]
+        scalar_row = [term("scalar"), term("divergence", self.direction[None, :, :])]
         polar_row = [
             term("gradient", self.direction[:, None, :]),
             term("polar", self.identity) + term("polar_projection", self.quadrupole),
@@ -120,14 +142,14 @@ class EquivariantConv3d(nn.Module):
     def forward(
         self,
         scalar: Tensor,
-        vector: Tensor,
+        polar: Tensor,
         axial: Tensor | None = None,
         *,
         return_axial: bool = False,
     ) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]:
         """Apply periodic O(3)-equivariant convolution followed by scalar-gated nonlinearity."""
         output_axial = return_axial or axial is not None
-        parts = [scalar.unsqueeze(-2), vector]
+        parts = [scalar.unsqueeze(-2), polar]
         if axial is not None:
             if not self.input_axial:
                 raise ValueError("This convolution layer does not accept an axial input.")
@@ -162,13 +184,14 @@ class ActorCritic(nn.Module):
         conv_layers: int = 2,
         residual: bool = False,
         hidden_dim: int = 32,
+        layer_normalization: bool = False,
+        head_hidden_dims: tuple[int, ...] = (),
     ) -> None:
         super().__init__()
-        if type(conv_layers) is not int or conv_layers < 1:
+        if conv_layers < 1:
             raise ValueError("conv_layers must be a positive integer.")
-        if not isinstance(residual, bool):
-            raise ValueError(f"residual must be a bool, got {residual!r}.")
         self.residual = residual
+        self.layer_normalization = layer_normalization
         self.convolutions = nn.ModuleList(
             EquivariantConv3d(
                 1 if index == 0 else channels,
@@ -178,9 +201,11 @@ class ActorCritic(nn.Module):
             )
             for index in range(conv_layers)
         )
-        self.shared = nn.Sequential(nn.Linear(3 * channels + 2, hidden_dim), nn.Tanh())
-        self.actor = nn.Linear(hidden_dim, num_actions)
-        self.critic = nn.Linear(hidden_dim, 1)
+        self.shared = nn.Sequential(nn.Linear(7 * channels, hidden_dim), nn.Tanh())
+        self.context = nn.Sequential(nn.Linear(OBSERVATION_SCALARS, hidden_dim), nn.Tanh())
+        readout_width = 2 * hidden_dim
+        self.actor = _build_head(readout_width, head_hidden_dims, num_actions)
+        self.critic = _build_head(readout_width, head_hidden_dims, 1)
 
     @classmethod
     def from_config(cls, num_actions: int, config: PolicyConfig) -> ActorCritic:
@@ -192,6 +217,8 @@ class ActorCritic(nn.Module):
             conv_layers=config.conv_layers,
             residual=config.residual,
             hidden_dim=config.hidden_dim,
+            layer_normalization=config.layer_normalization,
+            head_hidden_dims=config.head_hidden_dims,
         )
 
     def encode(self, fields: Tensor) -> tuple[Tensor, Tensor, Tensor]:
@@ -201,7 +228,10 @@ class ActorCritic(nn.Module):
         layers = iter(self.convolutions)
         scalar, polar, axial = next(layers)(scalar, polar, return_axial=True)
         for layer in layers:
-            next_scalar, next_polar, next_axial = layer(scalar, polar, axial)
+            inputs = (scalar, polar, axial)
+            if self.layer_normalization:
+                inputs = tuple(_normalize_rms(field) for field in inputs)
+            next_scalar, next_polar, next_axial = layer(*inputs)
             if self.residual:
                 next_scalar = scalar + next_scalar
                 next_polar = polar + next_polar
@@ -217,11 +247,12 @@ class ActorCritic(nn.Module):
     ) -> tuple[Categorical, Tensor]:
         """Compute masked action distribution and state-value estimate for a batch of observations."""
         scalar, polar, axial = self.encode(fields)
-        mean_scalar = scalar.mean(dim=(1, 2, 3))
-        mean_polar_power = polar.square().sum(dim=-2).mean(dim=(1, 2, 3))
-        mean_axial_power = axial.square().sum(dim=-2).mean(dim=(1, 2, 3))
-        invariant = torch.cat((mean_scalar, mean_polar_power, scalars, mean_axial_power), dim=-1)
-        features = self.shared(invariant)
+        std, mean = torch.std_mean(scalar, dim=_SPATIAL_DIMS, correction=0)
+        invariant = torch.cat(
+            (mean, std, scalar.amax(dim=_SPATIAL_DIMS), *_vector_statistics(polar), *_vector_statistics(axial)),
+            dim=-1,
+        )
+        features = torch.cat((self.shared(invariant), self.context(scalars)), dim=-1)
         logits = self.actor(features).masked_fill(~action_mask, -torch.inf)
         return Categorical(logits=logits), self.critic(features).squeeze(-1)
 

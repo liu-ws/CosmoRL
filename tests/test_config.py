@@ -34,7 +34,7 @@ class ConfigTests(unittest.TestCase):
         payload = {
             "simulation": {"grid_size": 8, "box_mpc": 50.0, "a_initial": 0.1, "a_final": 1.0},
             "environment": {"budget": 40, "reward_every": "terminal"},
-            "policy": {"kernel_size": 5, "conv_layers": 3, "residual": True},
+            "policy": {"kernel_size": 5, "conv_layers": 3, "residual": True, "head_hidden_dims": [64, 32]},
         }
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "exp.json"
@@ -45,6 +45,7 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(cfg.environment.reference_steps, 160)
             self.assertIsNone(cfg.environment.reward_every)
             self.assertTrue(cfg.policy.residual)
+            self.assertEqual(cfg.policy.head_hidden_dims, (64, 32))
 
     def test_unknown_key_raises_value_error(self) -> None:
         with self.assertRaises(ValueError):
@@ -62,6 +63,8 @@ class ConfigTests(unittest.TestCase):
     def test_invalid_policy_and_ppo_parameters_raise(self) -> None:
         with self.assertRaises(ValueError):
             PolicyConfig(kernel_size=4)
+        with self.assertRaises(ValueError):
+            PolicyConfig(head_hidden_dims=(32, 0))
         with self.assertRaises(ValueError):
             PPOConfig(gae_lambda=1.5)
         with self.assertRaises(ValueError):

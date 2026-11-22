@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import csv
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
+from math import ceil, exp, log
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -19,8 +21,8 @@ from .config import (
     SimulationConfig,
 )
 from .physics.cosmology import InitialConditions
-from .physics.pm import Integrator, ParticleState, PeriodicMesh
-from .rl.environment import FieldErrors, TimeStepEnvironment
+from .physics.pm import Integrator, ParticleState, PeriodicMesh, fixed_targets
+from .rl.environment import FieldErrors, ObservationScales, TimeStepEnvironment
 from .rl.network import ActorCritic
 from .rl.ppo import collect_episode, evaluate_episode, update_policy
 
@@ -48,6 +50,8 @@ class UpdateMetrics:
     mean_reward: float
     mean_pm_steps: float
     ppo_loss: float
+    mean_late_free_steps: float = 0.0
+    failure_rate: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -61,13 +65,16 @@ class TrainingResult:
 
 @dataclass(frozen=True)
 class EvaluationEpisodeResult:
-    """Comparison between a trained policy and a fixed-step baseline for one seed."""
+    """Same-cost comparison between a policy and deterministic schedules."""
 
     seed: int
     policy_steps: int
     fixed_steps: int
     policy_errors: FieldErrors | None
     fixed_errors: FieldErrors
+    late_fine_errors: FieldErrors | None = None
+    late_free_steps: int = 0
+    last_free_a: float | None = None
 
 
 @dataclass(frozen=True)
@@ -78,14 +85,15 @@ class EvaluationResult:
     environment: EnvironmentConfig
     episodes: tuple[EvaluationEpisodeResult, ...]
 
+    @property
+    def failure_rate(self) -> float:
+        return sum(item.policy_errors is None for item in self.episodes) / len(self.episodes)
+
 
 def resolve_device(runtime: RuntimeConfig) -> torch.device:
     """Configure PyTorch CPU threads and resolve the execution device."""
     torch.set_num_threads(runtime.threads)
-    if runtime.device == "auto":
-        backend = "cuda" if torch.cuda.is_available() else "cpu"
-    else:
-        backend = runtime.device
+    backend = ("cuda" if torch.cuda.is_available() else "cpu") if runtime.device == "auto" else runtime.device
     if backend == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested in runtime.device, but no CUDA device is available.")
     return torch.device(backend)
@@ -128,6 +136,30 @@ def load_checkpoint(path: str | Path) -> dict[str, Any]:
     if not checkpoint_path.is_file():
         raise FileNotFoundError(f"Checkpoint file not found: {checkpoint_path}")
     return torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+
+
+def late_fine_targets(config: EnvironmentConfig, steps: int) -> Iterator[float]:
+    """Schedule coarse early steps followed by finer late steps with exact step count."""
+    start, end = config.a_initial, config.a_final
+    interval = log(end / start)
+    average = interval / steps
+    fine = max((action for action in config.actions if action <= average), default=average)
+    coarse = min((action for action in config.actions if action >= average), default=average)
+    if not fine < average < coarse:
+        yield from fixed_targets(start, end, steps)
+        return
+
+    coarse_steps = min(steps - 1, ceil(interval / coarse) - 1, ceil((interval - steps * fine) / (coarse - fine)))
+    for index in range(1, coarse_steps + 1):
+        yield start * exp(index * coarse)
+    start *= exp(coarse_steps * coarse)
+    remaining = steps - coarse_steps
+    if (remaining - 1) * fine < log(end / start) <= remaining * fine:
+        for index in range(1, remaining):
+            yield start * exp(index * fine)
+        yield end
+    else:
+        yield from fixed_targets(start, end, remaining)
 
 
 def run_simulation(config: ExperimentConfig) -> SimulationResult:
@@ -178,6 +210,10 @@ def run_training(
     device = resolve_device(config.runtime)
     integrator, initial = build_simulation(config.simulation, config.cosmology, device)
     environment = TimeStepEnvironment(integrator, initial, config.environment)
+    seeds_per_update = config.training.episodes_per_update // config.training.attempts_per_seed
+    if config.environment.normalize_inputs:
+        calibration_count = min(3, config.training.updates * seeds_per_update)
+        environment.calibrate_observations(range(config.training.seed, config.training.seed + calibration_count))
 
     torch.manual_seed(config.training.seed)
     policy = ActorCritic.from_config(len(config.environment.actions), config.policy).to(device)
@@ -187,18 +223,28 @@ def run_training(
     history: list[UpdateMetrics] = []
     for update in range(1, config.training.updates + 1):
         rollouts = [
-            collect_episode(environment, policy, seed, gae_lambda=config.ppo.gae_lambda)
-            for seed in range(next_seed, next_seed + config.training.episodes_per_update)
+            collect_episode(
+                environment,
+                policy,
+                seed,
+                gae_lambda=config.ppo.gae_lambda,
+                offload_observations=config.training.offload_observations,
+            )
+            for seed in range(next_seed, next_seed + seeds_per_update)
+            for _ in range(config.training.attempts_per_seed)
         ]
-        next_seed += len(rollouts)
+        next_seed += seeds_per_update
         loss = update_policy(policy, optimizer, rollouts, config.ppo)
         metrics = UpdateMetrics(
             update=update,
             mean_reward=sum(r.reward for r in rollouts) / len(rollouts),
             mean_pm_steps=sum(len(r.observations) for r in rollouts) / len(rollouts),
             ppo_loss=loss,
+            mean_late_free_steps=sum(r.late_free_steps for r in rollouts) / len(rollouts),
+            failure_rate=sum(not r.successful for r in rollouts) / len(rollouts),
         )
         history.append(metrics)
+        del rollouts
         if on_update is not None:
             on_update(metrics)
 
@@ -209,6 +255,9 @@ def run_training(
             "cosmology": asdict(config.cosmology),
             "simulation": config.simulation.to_mesh_dict(),
             "environment": asdict(config.environment),
+            "observation_scales": (
+                asdict(environment.observation_scales) if environment.observation_scales is not None else None
+            ),
             "ppo": asdict(config.ppo),
             "next_seed": next_seed,
         },
@@ -221,21 +270,23 @@ def run_training(
     )
 
 
-def run_evaluation(config: ExperimentConfig) -> EvaluationResult:
-    """Evaluate a saved PPO policy checkpoint against a fixed-step baseline."""
-    device = resolve_device(config.runtime)
-    eval_cfg = config.evaluation
-    checkpoint = load_checkpoint(eval_cfg.checkpoint_path)
+def _restore_from_checkpoint(
+    checkpoint: dict[str, Any],
+    device: torch.device,
+) -> tuple[ActorCritic, TimeStepEnvironment, Integrator, EnvironmentConfig]:
+    """Reconstruct policy, environment, and integrator from a training checkpoint."""
+    env_cfg = EnvironmentConfig(**checkpoint["environment"])
+    scales_data = checkpoint.get("observation_scales")
+    if env_cfg.normalize_inputs and scales_data is None:
+        raise ValueError("Checkpoint is missing calibrated observation scales.")
+    observation_scales = ObservationScales(**scales_data) if scales_data is not None else None
 
-    env_data = checkpoint.get("environment") or checkpoint["episode"]
-    env_cfg = EnvironmentConfig(**env_data)
     policy_cfg = PolicyConfig(**checkpoint["policy_config"])
-    cosmology_cfg = CosmologyConfig(**checkpoint.get("cosmology", {}))
-
+    cosmology_cfg = CosmologyConfig(**checkpoint["cosmology"])
     sim_raw = checkpoint["simulation"]
     sim_cfg = SimulationConfig(
-        grid_size=sim_raw.get("grid_size", sim_raw.get("grid")),
-        particle_size=sim_raw.get("particle_size", sim_raw.get("particles")),
+        grid_size=sim_raw["grid_size"],
+        particle_size=sim_raw["particle_size"],
         box_mpc=sim_raw["box_mpc"],
         a_initial=sim_raw["a_initial"],
         a_final=env_cfg.a_final,
@@ -247,26 +298,95 @@ def run_evaluation(config: ExperimentConfig) -> EvaluationResult:
     policy.eval()
 
     integrator, initial = build_simulation(sim_cfg, cosmology_cfg, device)
-    environment = TimeStepEnvironment(integrator, initial, env_cfg)
+    environment = TimeStepEnvironment(
+        integrator,
+        initial,
+        env_cfg,
+        observation_scales=observation_scales,
+    )
+    return policy, environment, integrator, env_cfg
+
+
+def _write_evaluation_csv(result: EvaluationResult, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    output = NamedTemporaryFile(dir=target.parent, mode="w", newline="", encoding="utf-8", delete=False)
+    temporary = Path(output.name)
+    try:
+        with output:
+            writer = csv.writer(output)
+            writer.writerow(
+                (
+                    "seed",
+                    "method",
+                    "pm_steps",
+                    "density_rms_pct",
+                    "power_rms_pct",
+                    "cross_correlation",
+                    "failed",
+                    "late_free_steps",
+                    "last_free_a",
+                )
+            )
+            for item in result.episodes:
+                for method, errors in (
+                    ("policy", item.policy_errors),
+                    ("fixed", item.fixed_errors),
+                    ("late_fine", item.late_fine_errors),
+                ):
+                    metric = (
+                        ("", "", "")
+                        if errors is None
+                        else (errors.density_rms_pct, errors.power_rms_pct, errors.correlation)
+                    )
+                    trace = (item.late_free_steps, item.last_free_a) if method == "policy" else ("", "")
+                    writer.writerow((item.seed, method, item.policy_steps, *metric, errors is None, *trace))
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def run_evaluation(config: ExperimentConfig) -> EvaluationResult:
+    """Evaluate a policy greedily against deterministic schedules at its actual cost."""
+    eval_cfg = config.evaluation
+    csv_path = Path(eval_cfg.output_path) if eval_cfg.output_path is not None else None
+    if csv_path is not None and csv_path.resolve() == Path(eval_cfg.checkpoint_path).resolve():
+        raise ValueError("The evaluation CSV path must differ from the checkpoint path.")
+
+    device = resolve_device(config.runtime)
+    checkpoint = load_checkpoint(eval_cfg.checkpoint_path)
+    policy, environment, integrator, env_cfg = _restore_from_checkpoint(checkpoint, device)
 
     first_seed = checkpoint["next_seed"] if eval_cfg.seed is None else eval_cfg.seed
     results: list[EvaluationEpisodeResult] = []
     for seed in range(first_seed, first_seed + eval_cfg.episodes):
         outcome = evaluate_episode(environment, policy, seed)
-        assert environment.initial_state is not None
-        baseline = integrator.advance_fixed(environment.initial_state, env_cfg.a_final, env_cfg.budget)
+        steps = environment.steps_used
+        baseline = integrator.advance_fixed(environment.initial_state, env_cfg.a_final, steps)
+        fixed_errors = environment.errors(baseline)
+        del baseline
+
+        late_fine = environment.initial_state
+        for target in late_fine_targets(env_cfg, steps):
+            late_fine = integrator.step(late_fine, target)
+
         results.append(
             EvaluationEpisodeResult(
                 seed=seed,
-                policy_steps=environment.steps_used,
-                fixed_steps=env_cfg.budget,
+                policy_steps=steps,
+                fixed_steps=steps,
                 policy_errors=outcome.errors,
-                fixed_errors=environment.errors(baseline),
+                fixed_errors=fixed_errors,
+                late_fine_errors=environment.errors(late_fine),
+                late_free_steps=environment.late_free_steps,
+                last_free_a=environment.last_free_a,
             )
         )
 
-    return EvaluationResult(
+    result = EvaluationResult(
         checkpoint_path=Path(eval_cfg.checkpoint_path),
         environment=env_cfg,
         episodes=tuple(results),
     )
+    if csv_path is not None:
+        _write_evaluation_csv(result, csv_path)
+    return result
