@@ -20,13 +20,12 @@ a_initial = 0.05
 a_final = 1.0
 
 [environment]
-budget = 48
 reference_steps = 192
 actions = [0.01, 0.02, 0.04, 0.08]
 density_scale = 1e-6
 power_scale = 1e-6
 normalize_inputs = true
-# step_cost = 0.0002
+step_cost = 0.0002
 max_steps = 120
 progress_reward = 0.0
 reward_every = "terminal"
@@ -49,7 +48,6 @@ value_coef = 0.5
 entropy_coef = 0.01
 gae_lambda = 0.95
 max_grad_norm = 0.5
-decision_steps_only = true
 
 [training]
 seed = 0

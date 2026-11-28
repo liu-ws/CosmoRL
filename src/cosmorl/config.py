@@ -148,18 +148,17 @@ class SimulationConfig:
 
 @dataclass(frozen=True)
 class EnvironmentConfig:
-    """Adaptive time-stepping settings with a hard budget or per-step cost."""
+    """Adaptive time-stepping settings with per-step cost penalty."""
 
     a_initial: float = 0.05
     a_final: float = 1.0
-    budget: int = 48
     reference_steps: int | None = None
     actions: tuple[float, ...] = (0.01, 0.02, 0.04, 0.08)
     density_scale: float = 1e-6
     power_scale: float = 1e-6
     reward_every: int | None = None
     normalize_inputs: bool = False
-    step_cost: float | None = None
+    step_cost: float = 0.0002
     max_steps: int = 120
     progress_reward: float = 0.0
 
@@ -170,18 +169,17 @@ class EnvironmentConfig:
             raise ValueError("environment.actions must be a non-empty sequence of positive numbers.")
         object.__setattr__(self, "actions", actions_tuple)
 
-        _require_int(self.budget, "environment.budget", minimum=1)
         _require_int(self.max_steps, "environment.max_steps", minimum=1)
-        if self.step_cost is not None:
-            _require_float(self.step_cost, "environment.step_cost", non_negative=True)
+        _require_float(self.step_cost, "environment.step_cost", non_negative=True)
         _require_float(self.progress_reward, "environment.progress_reward", non_negative=True)
-        if self.minimum_steps(self.a_initial) > self.step_limit:
-            raise ValueError("The PM step limit cannot reach a_final even using the largest time step.")
+        min_steps = ceil(log(self.a_final / self.a_initial) / max(self.actions) - 1e-10)
+        if min_steps > self.max_steps:
+            raise ValueError("environment.max_steps cannot reach a_final even using the largest time step.")
 
-        resolved_ref = 4 * self.step_limit if self.reference_steps is None else self.reference_steps
+        resolved_ref = 4 * self.max_steps if self.reference_steps is None else self.reference_steps
         _require_int(resolved_ref, "environment.reference_steps", minimum=1)
-        if resolved_ref <= self.step_limit:
-            raise ValueError("environment.reference_steps must be strictly greater than the PM step limit.")
+        if resolved_ref <= self.max_steps:
+            raise ValueError("environment.reference_steps must be strictly greater than environment.max_steps.")
         object.__setattr__(self, "reference_steps", resolved_ref)
 
         _require_float(self.density_scale, "environment.density_scale", positive=True)
@@ -189,29 +187,6 @@ class EnvironmentConfig:
         if self.reward_every is not None:
             _require_int(self.reward_every, "environment.reward_every", minimum=1)
         _require_bool(self.normalize_inputs, "environment.normalize_inputs")
-
-    @property
-    def step_limit(self) -> int:
-        return self.budget if self.step_cost is None else self.max_steps
-
-    def minimum_steps(self, a: float) -> int:
-        """Minimum number of remaining KDK steps required to reach a_final."""
-        return ceil(log(self.a_final / a) / max(self.actions) - 1e-10)
-
-    def legal_targets(self, a: float, remaining: int) -> tuple[float | None, ...]:
-        """Return legal target scale factors under the hard budget or soft step cost."""
-        interval = log(self.a_final / a)
-        legal: list[float | None] = []
-        seen: set[float] = set()
-        for step_size in self.actions:
-            target = self.a_final if step_size >= interval - 1e-12 else a * exp(step_size)
-            too_expensive = self.step_cost is None and self.minimum_steps(target) >= remaining
-            if target in seen or target <= a or too_expensive:
-                legal.append(None)
-            else:
-                legal.append(target)
-                seen.add(target)
-        return tuple(legal)
 
 
 @dataclass(frozen=True)
@@ -254,7 +229,6 @@ class PPOConfig:
     entropy_coef: float = 0.01
     gae_lambda: float = 0.95
     max_grad_norm: float = 0.5
-    decision_steps_only: bool = True
 
     def __post_init__(self) -> None:
         _require_float(self.learning_rate, "ppo.learning_rate", positive=True)
@@ -266,7 +240,6 @@ class PPOConfig:
         if not (_is_finite_number(self.gae_lambda) and 0.0 <= self.gae_lambda <= 1.0):
             raise ValueError(f"ppo.gae_lambda must be in [0, 1], got {self.gae_lambda!r}.")
         _require_float(self.max_grad_norm, "ppo.max_grad_norm", positive=True)
-        _require_bool(self.decision_steps_only, "ppo.decision_steps_only")
 
 
 @dataclass(frozen=True)
@@ -409,11 +382,6 @@ class ExperimentConfig:
             if evl.seed is None
             else f"seed = {evl.seed}"
         )
-        step_cost_line = (
-            "# step_cost = 0.0002  # set to use a soft cost and max_steps"
-            if env.step_cost is None
-            else f"step_cost = {env.step_cost:g}"
-        )
         eval_output_line = (
             '# output_path = "outputs/evaluation.csv"'
             if evl.output_path is None
@@ -447,13 +415,12 @@ class ExperimentConfig:
                 sim_output_line,
                 "",
                 "[environment]",
-                f"budget = {env.budget}",
                 f"reference_steps = {env.reference_steps}",
                 f"actions = [{actions_literal}]",
                 f"density_scale = {env.density_scale:g}",
                 f"power_scale = {env.power_scale:g}",
                 f"normalize_inputs = {_fmt_bool(env.normalize_inputs)}",
-                step_cost_line,
+                f"step_cost = {env.step_cost:g}",
                 f"max_steps = {env.max_steps}",
                 f"progress_reward = {env.progress_reward:g}",
                 reward_line,
@@ -476,7 +443,6 @@ class ExperimentConfig:
                 f"entropy_coef = {ppo.entropy_coef:g}",
                 f"gae_lambda = {ppo.gae_lambda:g}",
                 f"max_grad_norm = {ppo.max_grad_norm:g}",
-                f"decision_steps_only = {_fmt_bool(ppo.decision_steps_only)}",
                 "",
                 "[training]",
                 f"seed = {trn.seed}",

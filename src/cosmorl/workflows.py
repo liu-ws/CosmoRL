@@ -50,7 +50,6 @@ class UpdateMetrics:
     mean_reward: float
     mean_pm_steps: float
     ppo_loss: float
-    mean_late_free_steps: float = 0.0
     failure_rate: float = 0.0
 
 
@@ -73,8 +72,6 @@ class EvaluationEpisodeResult:
     policy_errors: FieldErrors | None
     fixed_errors: FieldErrors
     late_fine_errors: FieldErrors | None = None
-    late_free_steps: int = 0
-    last_free_a: float | None = None
 
 
 @dataclass(frozen=True)
@@ -240,7 +237,6 @@ def run_training(
             mean_reward=sum(r.reward for r in rollouts) / len(rollouts),
             mean_pm_steps=sum(len(r.observations) for r in rollouts) / len(rollouts),
             ppo_loss=loss,
-            mean_late_free_steps=sum(r.late_free_steps for r in rollouts) / len(rollouts),
             failure_rate=sum(not r.successful for r in rollouts) / len(rollouts),
         )
         history.append(metrics)
@@ -323,8 +319,6 @@ def _write_evaluation_csv(result: EvaluationResult, target: Path) -> None:
                     "power_rms_pct",
                     "cross_correlation",
                     "failed",
-                    "late_free_steps",
-                    "last_free_a",
                 )
             )
             for item in result.episodes:
@@ -338,8 +332,7 @@ def _write_evaluation_csv(result: EvaluationResult, target: Path) -> None:
                         if errors is None
                         else (errors.density_rms_pct, errors.power_rms_pct, errors.correlation)
                     )
-                    trace = (item.late_free_steps, item.last_free_a) if method == "policy" else ("", "")
-                    writer.writerow((item.seed, method, item.policy_steps, *metric, errors is None, *trace))
+                    writer.writerow((item.seed, method, item.policy_steps, *metric, errors is None))
         temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)
@@ -377,8 +370,6 @@ def run_evaluation(config: ExperimentConfig) -> EvaluationResult:
                 policy_errors=outcome.errors,
                 fixed_errors=fixed_errors,
                 late_fine_errors=environment.errors(late_fine),
-                late_free_steps=environment.late_free_steps,
-                last_free_a=environment.last_free_a,
             )
         )
 

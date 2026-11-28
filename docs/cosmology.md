@@ -490,61 +490,92 @@ $$
 
 为精确包含重子与冷暗物质的尺度相关差异、辐射背景以及与牛顿 $N$ 体模拟自洽的规范定义，实际实验方案采用玻尔兹曼求解器 CLASS 在 $z_i = a_i^{-1} - 1$ 处提供的 N-body 规范传递函数，从同一份原初曲率扰动实现同步生成初始位移与动量：
 
-1. **原初曲率功率谱与离散傅里叶振幅推导**：
-   原初曲率扰动 $\mathcal R$ 采用幂律无量纲功率谱 $\Delta_{\mathcal R}^2(k) = A_s (k / k_{\rm pivot})^{n_s - 1}$（默认 $A_s = 2.1\times 10^{-9}$、$n_s = 0.965$、$k_{\rm pivot} = 0.05\,\mathrm{Mpc}^{-1}$），对应的三维功率谱为：
+#### 原初曲率功率谱与离散傅里叶振幅推导
 
-   $$
-   P_{\mathcal R}(k) = \frac{2\pi^2}{k^3}\Delta_{\mathcal R}^2(k)
-   = \frac{2\pi^2 A_s}{k_{\rm pivot}^3}\left(\frac{k}{k_{\rm pivot}}\right)^{n_s - 4},
-   \qquad k = \frac{|\mathbf q|}{L}.
-   $$
+原初曲率扰动 $\mathcal R$ 在共动体积 $V = L^3$ 的周期盒中连续傅里叶变换
 
-   在共动体积 $V = L^3$ 的周期盒中，连续场 $\mathcal R(\mathbf x)$ 展开为 $\mathcal R(\mathbf x) = \frac{1}{V}\sum_{\mathbf k}\tilde{\mathcal R}(\mathbf k)e^{i\mathbf k\cdot\mathbf x}$，其离散傅里叶模的方差满足 $\langle |\tilde{\mathcal R}(\mathbf k)|^2 \rangle = V P_{\mathcal R}(k)$。若在每轴 $N$ 个格点上采用非归一化正变换 $\widehat{\mathcal R}(\mathbf q) = \sum_{\mathbf j}\mathcal R(\mathbf x_{\mathbf j})e^{-i\mathbf q\cdot\mathbf y_{\mathbf j}}$，则 Riemann 求和给出 $\tilde{\mathcal R}(\mathbf k) \approx \frac{V}{N^3}\widehat{\mathcal R}(\mathbf q)$，因此：
+$$
+\tilde{\mathcal{R}}(\mathbf{k}) = \int_V \mathcal{R}(\mathbf{x}) e^{-i\mathbf{k}\cdot\mathbf{x}}\,d^3x
+$$
 
-   $$
-   \langle |\widehat{\mathcal R}(\mathbf q)|^2 \rangle
-   = \left(\frac{N^3}{V}\right)^2 V P_{\mathcal R}(k)
-   = \frac{N^6}{L^3} P_{\mathcal R}(k).
-   $$
+按功率谱的定义，这个积分结果的方差应该等于：
 
-   另一方面，对实空间独立同分布标准正态白噪声 $w_{\mathbf j} \sim \mathcal N(0, 1)$ 作同一非归一化正变换，得到 $W(\mathbf q) = \sum_{\mathbf j} w_{\mathbf j} e^{-i\mathbf q\cdot\mathbf y_{\mathbf j}}$，由独立性有 $\langle |W(\mathbf q)|^2 \rangle = \sum_{\mathbf j}\langle w_{\mathbf j}^2\rangle = N^3$。因此，构造原初曲率场的离散谱为：
+$$
+\langle \vert{}\tilde{\mathcal{R}}(\mathbf{k})\vert{}^2 \rangle = V P_{\mathcal{R}}(k) = L^3 P_{\mathcal{R}}(k)
+$$
 
-   $$
-   \boxed{\widehat{\mathcal R}(\mathbf q) = W(\mathbf q)\sqrt{\left(\frac{N}{L}\right)^3 P_{\mathcal R}(k)},}
-   $$
+实际离散傅立叶变换采用的方式是
 
-   可严格检验 $\langle |\widehat{\mathcal R}(\mathbf q)|^2 \rangle = N^3 \cdot \frac{N^3}{L^3} P_{\mathcal R}(k) = \frac{N^6}{L^3} P_{\mathcal R}(k)$，且因白噪声为实数场，自动保证 Hermitian 共轭对称性。
+$$
+\widehat{\mathcal{R}}(\mathbf{q}) = \sum_{\mathbf{j}} \mathcal{R}(\mathbf{x}_{\mathbf{j}}) e^{-i\mathbf{q}\cdot\mathbf{y}_{\mathbf{j}}},\quad |\mathbf q| = Lk
+$$
 
-2. **单流体传递函数合并**：
-   从 CLASS 获取红移 $z_i$ 处 N-body 规范的重子与冷暗物质密度传递函数（$T_{\delta,b}, T_{\delta,{\rm cdm}}$）和速度散度传递函数（$T_{\theta,b}, T_{\theta,{\rm cdm}}$），按背景质量占比 $f_b = \frac{\omega_b}{\omega_b + \omega_{\rm cdm}}$ 加权合并为总物质单流体传递函数：
+用黎曼和去近似积分，积分 $\approx$ 求和 $\times$ 单个格点体积 $\Delta V = (L/N)^3$，反过来就是：
 
-   $$
-   T_\delta(k, z_i) = f_b T_{\delta,b} + (1 - f_b)T_{\delta,{\rm cdm}}, \qquad
-   T_\theta(k, z_i) = f_b T_{\theta,b} + (1 - f_b)T_{\theta,{\rm cdm}}.
-   $$
+$$
+\widehat{\mathcal{R}} \approx \frac{1}{\Delta V}\tilde{\mathcal{R}} = \frac{N^3}{L^3}\tilde{\mathcal{R}}
+$$
 
-   在 $\ln k$ 空间对数插值到网格波数后，分别乘以同一份 $\widehat{\mathcal R}(\mathbf q)$ 得到相位一致的初始密度谱 $\widehat\delta_i(\mathbf q) = T_\delta(k, z_i)\widehat{\mathcal R}(\mathbf q)$ 与速度散度谱 $\widehat\theta_i(\mathbf q) = T_\theta(k, z_i)\widehat{\mathcal R}(\mathbf q)$。
+两边取平方求方差，所以实际 FFT 结果的目标方差应该是：
 
-3. **位移与无量纲正则动量的傅里叶反解**：
-   CLASS 输出的速度散度定义为 $\theta_i = \nabla_x\cdot(\mathbf v_{\rm pec}/c)$（量纲为 $\mathrm{Mpc}^{-1}$）。将 $\mathbf v_{\rm pec} = \frac{H_0 L}{a_i}\mathbf u_i$ 与 $\nabla_x = L^{-1}\nabla_y$ 代入：
+$$
+\langle \vert{}\widehat{\mathcal{R}}(\mathbf{q})\vert{}^2 \rangle = \left(\frac{N^3}{L^3}\right)^2 \cdot L^3 P_{\mathcal{R}}(k) = \frac{N^6}{L^3} P_{\mathcal{R}}(k)
+$$
 
-   $$
-   \theta_i = \frac{1}{L}\nabla_y\cdot\left(\frac{H_0 L}{a_i c}\mathbf u_i\right)
-   = \frac{H_0/c}{a_i}\,\nabla_y\cdot\mathbf u_i.
-   $$
+另一方面，我们实际上是在实空间的每个格点都采样了一个方差为 $1$ 的独立随机数 $w_{\mathbf{j}}$，并对它做同样不归一化的 FFT 得到 $W(\mathbf{q})$，本质上是把 $N^3$ 个独立随机数相加。根据概率论，独立随机变量相加时方差直接相加，所以白噪声在傅里叶空间的原始方差是：
+$$
+\langle \vert{}W(\mathbf{q})\vert{}^2 \rangle = N^3 \times 1 = N^3
+$$
 
-   在傅里叶空间中，$\nabla_y\cdot\mathbf u_i \leftrightarrow i\mathbf q\cdot\widehat{\mathbf u}_i$，结合无旋条件 $\mathbf q\times\widehat{\mathbf u}_i = \mathbf 0$，解得：
+目标方差除以随机采样的原始方差，就得到需要缩放的倍数：
 
-   $$
-   i\mathbf q\cdot\widehat{\mathbf u}_i = \frac{a_i}{H_0/c}\widehat\theta_i
-   \;\Longrightarrow\;
-   \boxed{
-   \widehat{\mathbf s}_i(\mathbf q) = i\frac{\mathbf q}{q^2}\widehat\delta_i(\mathbf q), \qquad
-   \widehat{\mathbf u}_i(\mathbf q) = -i\frac{\mathbf q}{q^2}\frac{a_i}{H_0/c}\widehat\theta_i(\mathbf q).
-   }
-   $$
+$$
+\frac{\frac{N^6}{L^3} P_{\mathcal{R}}(k)}{N^3} = \left(\frac{N}{L}\right)^3 P_{\mathcal{R}}(k)
+$$
 
-   将零模（$\mathbf q = \mathbf 0$）与所有 Nyquist 平面置零，经逆傅里叶变换回实空间得到格点位移 $\mathbf s_i$ 与初始动量 $\mathbf u_i$，并将粒子位置按周期边界折回 $\mathbf y_i = \operatorname{wrap}[\mathbf Q + \mathbf s_i]$。后续演化直接使用 CLASS 返回的自洽背景参数 $(\Omega_m, \Omega_\Lambda, \Omega_r)$ 计算 KDK 积分因子。
+因为给场本身乘的系数是振幅（方差的开根号），所以最终要给白噪声 $W(\mathbf{q})$ 乘上：
+
+$$
+\sqrt{\left(\frac{N}{L}\right)^3 P_{\mathcal{R}}(k)}
+$$
+
+实际采用的原初功率谱（ $A_s = 2.1\times 10^{-9}$、$n_s = 0.965$、$k_{\rm pivot} = 0.05\,\mathrm{Mpc}^{-1}$）
+
+$$
+P_{\mathcal R}(k) = \frac{2\pi^2}{k^3}\Delta_{\mathcal R}^2(k)
+= \frac{2\pi^2 A_s}{k_{\rm pivot}^3}\left(\frac{k}{k_{\rm pivot}}\right)^{n_s - 4}
+$$
+
+#### 单流体传递函数合并
+从 CLASS 获取红移 $z_i$ 处 N-body 规范的重子与冷暗物质密度传递函数（$T_{\delta,b}, T_{\delta,{\rm cdm}}$）和速度散度传递函数（$T_{\theta,b}, T_{\theta,{\rm cdm}}$），按背景质量占比 $f_b = \frac{\omega_b}{\omega_b + \omega_{\rm cdm}}$ 加权合并为总物质单流体传递函数：
+
+$$
+T_\delta(k, z_i) = f_b T_{\delta,b} + (1 - f_b)T_{\delta,{\rm cdm}}, \qquad
+T_\theta(k, z_i) = f_b T_{\theta,b} + (1 - f_b)T_{\theta,{\rm cdm}}.
+$$
+
+在 $\ln k$ 空间对数插值到网格波数后，分别乘以同一份 $\widehat{\mathcal R}(\mathbf q)$ 得到相位一致的初始密度谱 $\widehat\delta_i(\mathbf q) = T_\delta(k, z_i)\widehat{\mathcal R}(\mathbf q)$ 与速度散度谱 $\widehat\theta_i(\mathbf q) = T_\theta(k, z_i)\widehat{\mathcal R}(\mathbf q)$。
+
+#### 位移与无量纲正则动量的傅里叶反解
+CLASS 输出的速度散度定义为 $\theta_i = \nabla_x\cdot(\mathbf v_{\rm pec}/c)$（量纲为 $\mathrm{Mpc}^{-1}$）。将 $\mathbf v_{\rm pec} = \frac{H_0 L}{a_i}\mathbf u_i$ 与 $\nabla_x = L^{-1}\nabla_y$ 代入：
+
+$$
+\theta_i = \frac{1}{L}\nabla_y\cdot\left(\frac{H_0 L}{a_i c}\mathbf u_i\right)
+= \frac{H_0/c}{a_i}\,\nabla_y\cdot\mathbf u_i.
+$$
+
+在傅里叶空间中，$\nabla_y\cdot\mathbf u_i \leftrightarrow i\mathbf q\cdot\widehat{\mathbf u}_i$，结合无旋条件 $\mathbf q\times\widehat{\mathbf u}_i = \mathbf 0$，解得：
+
+$$
+i\mathbf q\cdot\widehat{\mathbf u}_i = \frac{a_i}{H_0/c}\widehat\theta_i
+\;\Longrightarrow\;
+\boxed{
+\widehat{\mathbf s}_i(\mathbf q) = i\frac{\mathbf q}{q^2}\widehat\delta_i(\mathbf q), \qquad
+\widehat{\mathbf u}_i(\mathbf q) = -i\frac{\mathbf q}{q^2}\frac{a_i}{H_0/c}\widehat\theta_i(\mathbf q).
+}
+$$
+
+将零模（$\mathbf q = \mathbf 0$）与所有 Nyquist 平面置零，经逆傅里叶变换回实空间得到格点位移 $\mathbf s_i$ 与初始动量 $\mathbf u_i$，并将粒子位置按周期边界折回 $\mathbf y_i = \operatorname{wrap}[\mathbf Q + \mathbf s_i]$。后续演化直接使用 CLASS 返回的自洽背景参数 $(\Omega_m, \Omega_\Lambda, \Omega_r)$ 计算 KDK 积分因子。
 
 ## 8. 粒子质量与 Einstein–de Sitter 解析检验方案
 

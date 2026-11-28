@@ -1,6 +1,6 @@
 # CosmoRL
 
-用 CLASS 生成平直 $\Lambda\mathrm{CDM}$ 宇宙学初值，用 PyTorch 实现周期性 Particle-Mesh（PM）引力模拟，并基于 $O(3)$ 等变三维卷积网络与带动作掩码的 PPO 学习自适应积分步长策略。
+用 CLASS 生成平直 $\Lambda\mathrm{CDM}$ 宇宙学初值，用 PyTorch 实现周期性 Particle-Mesh（PM）引力模拟，并基于 $O(3)$ 等变三维卷积网络与 PPO 学习自适应积分步长策略。
 
 > [!IMPORTANT]
 > 本项目为宇宙学课程大作业，包含若干物理与数值近似，仅供学习与实验研究参考。
@@ -56,7 +56,7 @@ cosmorl simulate -c configs/simulate.toml
 # 4. 训练 PPO 自适应步长策略
 cosmorl train -c configs/train.toml
 
-# 5. 对比评估策略与同预算固定步长基线
+# 5. 对比评估策略与同步数固定步长基线
 cosmorl evaluate -c configs/evaluate.toml
 ```
 

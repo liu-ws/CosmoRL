@@ -26,14 +26,13 @@ seed = 0             # 初始场随机种子
 # output_path = "outputs/snapshot.pt"
 
 [environment]
-budget = 48                                  # 允许新增的 PM 步数预算 B
 reference_steps = 600                        # 固定步长参考解的步数
 actions = [0.005, 0.01, 0.02, 0.04, 0.08]    # 离散候选步长 Δln(a)
 density_scale = 1e-6                         # 密度场误差尺度 τ_δ
 power_scale = 1e-6                           # 功率谱误差尺度 τ_P
 normalize_inputs = true                      # 按训练参考轨迹的 RMS 归一化观测
-# step_cost = 0.0002                         # 设置后使用软步数成本
-max_steps = 120                              # 软成本模式的终止上限
+step_cost = 0.0002                           # 每步固定惩罚成本
+max_steps = 120                              # 最大步数上限（防无限拖延的安全截断）
 progress_reward = 0.0                        # 完成整个演化区间时的累计推进奖励
 reward_every = "terminal"                    # "terminal"（仅终局）或正整数 N
 
@@ -55,7 +54,6 @@ value_coef = 0.5
 entropy_coef = 0.01
 gae_lambda = 0.95
 max_grad_norm = 0.5
-decision_steps_only = true
 
 [training]
 seed = 0

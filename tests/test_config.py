@@ -33,7 +33,7 @@ class ConfigTests(unittest.TestCase):
     def test_json_config_loading_and_reward_every_terminal(self) -> None:
         payload = {
             "simulation": {"grid_size": 8, "box_mpc": 50.0, "a_initial": 0.1, "a_final": 1.0},
-            "environment": {"budget": 40, "reward_every": "terminal"},
+            "environment": {"max_steps": 40, "reward_every": "terminal"},
             "policy": {"kernel_size": 5, "conv_layers": 3, "residual": True, "head_hidden_dims": [64, 32]},
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -70,12 +70,13 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             SimulationConfig(grid_size=1)
 
-    def test_action_mask_respects_budget_and_merges_clipped_actions(self) -> None:
-        config = EnvironmentConfig(a_initial=0.9, budget=2, reference_steps=8)
-        targets = config.legal_targets(0.9, remaining=2)
-        self.assertEqual(tuple(target is not None for target in targets), (False, False, True, True))
-        self.assertEqual(config.legal_targets(targets[2], remaining=1), (None, None, None, 1.0))
-        self.assertEqual(config.legal_targets(0.995, remaining=1), (1.0, None, None, None))
+    def test_environment_validates_step_cost_and_max_steps(self) -> None:
+        with self.assertRaises(ValueError):
+            EnvironmentConfig(step_cost=-0.1)
+        with self.assertRaises(ValueError):
+            EnvironmentConfig(a_initial=0.05, a_final=1.0, actions=(0.08,), max_steps=10, reference_steps=40)
+        with self.assertRaises(ValueError):
+            EnvironmentConfig(max_steps=40, reference_steps=40)
 
     def test_preset_configs_in_repo_are_valid(self) -> None:
         repo_configs = Path(__file__).resolve().parents[1] / "configs"

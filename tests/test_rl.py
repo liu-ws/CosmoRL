@@ -96,20 +96,18 @@ class EquivariantNetworkTests(unittest.TestCase):
         for actual, target in zip(transformed, expected, strict=True):
             torch.testing.assert_close(actual, target)
 
-    def test_policy_respects_reflection_and_action_mask(self) -> None:
+    def test_policy_respects_reflection(self) -> None:
         fields = torch.randn(1, 4, 3, 3, 3)
         scalars = torch.linspace(0.1, 0.9, OBSERVATION_SCALARS)[None]
-        allowed = torch.tensor([[True, False, True, True]])
         reflected = fields.flip(2)
         reflected[:, 1] *= -1
         for depth, residual in ((2, False), (4, True), (1, True)):
             with self.subTest(depth=depth, residual=residual):
                 policy = ActorCritic(4, conv_layers=depth, residual=residual)
-                original, v_original = policy(fields, scalars, allowed)
-                transformed, v_transformed = policy(reflected, scalars, allowed)
+                original, v_original = policy(fields, scalars)
+                transformed, v_transformed = policy(reflected, scalars)
                 torch.testing.assert_close(original.probs, transformed.probs)
                 torch.testing.assert_close(v_original, v_transformed)
-                self.assertEqual(original.probs[0, 1].item(), 0.0)
 
     def test_rotation_and_axis_permutation_preserve_network_symmetries(self) -> None:
         layer = EquivariantConv3d(2, 3)
@@ -120,9 +118,8 @@ class EquivariantNetworkTests(unittest.TestCase):
 
         policy = ActorCritic(4, channels=2, conv_layers=5, residual=True, layer_normalization=True, head_hidden_dims=(32, 16))
         scalars = torch.linspace(0.1, 0.9, OBSERVATION_SCALARS)[None]
-        allowed = torch.tensor([[True, False, True, True]])
         fields = torch.cat((scalar[..., :1], polar[..., 0]), dim=-1).movedim(-1, 1)
-        original, v_original = policy(fields, scalars, allowed)
+        original, v_original = policy(fields, scalars)
 
         transforms = (
             ("quarter_turn", lambda field: field.rot90(1, dims=(1, 2)), (1, 0, 2), (-1.0, 1.0, 1.0), 1),
@@ -146,7 +143,7 @@ class EquivariantNetworkTests(unittest.TestCase):
                     torch.testing.assert_close(actual, target)
 
                 fields_in = torch.cat((scalar_in[..., :1], polar_in[..., 0]), dim=-1).movedim(-1, 1)
-                distribution, value = policy(fields_in, scalars, allowed)
+                distribution, value = policy(fields_in, scalars)
                 torch.testing.assert_close(distribution.probs, original.probs)
                 torch.testing.assert_close(value, v_original)
 
@@ -185,7 +182,7 @@ class EnvironmentAndPPOTests(unittest.TestCase):
 
     def test_observation_normalization_uses_shared_reference_rms(self) -> None:
         config = EnvironmentConfig(
-            a_initial=0.5, a_final=0.6, budget=5, reference_steps=8, normalize_inputs=True,
+            a_initial=0.5, a_final=0.6, max_steps=5, reference_steps=8, normalize_inputs=True,
         )
         initial = InitialConditions(8, 100.0, config.a_initial, CosmologyConfig(), CPU)
         solver = Integrator(PeriodicMesh(8, initial.background.omega_m, CPU), initial.background)
@@ -201,7 +198,6 @@ class EnvironmentAndPPOTests(unittest.TestCase):
             self.assertEqual(normalized.scalars.shape, (OBSERVATION_SCALARS,))
             self.assertTrue(torch.isfinite(normalized.scalars).all())
             self.assertTrue(torch.equal(normalized.scalars, original.scalars))
-            self.assertTrue(torch.equal(normalized.action_mask, original.action_mask))
             assert environment.observation_scales is not None and environment.initial_state is not None
             density_rms, momentum_rms = environment.observation_scales.at(config.a_initial)
             torch.testing.assert_close(normalized.fields[0], original.fields[0] / density_rms)
@@ -224,9 +220,10 @@ class EnvironmentAndPPOTests(unittest.TestCase):
                 config = EnvironmentConfig(
                     a_initial=0.5,
                     a_final=0.6,
-                    budget=5,
+                    max_steps=5,
                     reference_steps=13,
                     actions=(0.04,),
+                    step_cost=0.0,
                     reward_every=interval,
                 )
                 environment = TimeStepEnvironment(solver, initial, config)
@@ -257,7 +254,9 @@ class EnvironmentAndPPOTests(unittest.TestCase):
                 )
 
     def test_dense_rewards_settle_failure_and_reset_between_episodes(self) -> None:
-        config = EnvironmentConfig(a_initial=0.5, a_final=0.6, budget=5, reference_steps=13, reward_every=1)
+        config = EnvironmentConfig(
+            a_initial=0.5, a_final=0.6, max_steps=5, reference_steps=13, step_cost=0.0, reward_every=1,
+        )
         initial = InitialConditions(8, 100.0, config.a_initial, CosmologyConfig(), CPU)
         solver = Integrator(PeriodicMesh(8, initial.background.omega_m, CPU), initial.background)
         environment = TimeStepEnvironment(solver, initial, config)
@@ -271,9 +270,9 @@ class EnvironmentAndPPOTests(unittest.TestCase):
         environment.reset(seed=13)
         self.assertEqual(environment.step(0).reward, first.reward)
 
-    def test_soft_cost_keeps_choices_until_cap_and_settles_progress(self) -> None:
+    def test_step_cost_keeps_choices_until_cap_and_settles_progress(self) -> None:
         config = EnvironmentConfig(
-            a_initial=0.5, a_final=0.6, budget=1, reference_steps=8, actions=(0.01, 0.08),
+            a_initial=0.5, a_final=0.6, reference_steps=8, actions=(0.01, 0.08),
             step_cost=0.002, max_steps=3, progress_reward=0.05, reward_every=1,
         )
         initial = InitialConditions(8, 100.0, config.a_initial, CosmologyConfig(), CPU)
@@ -281,18 +280,16 @@ class EnvironmentAndPPOTests(unittest.TestCase):
         environment = TimeStepEnvironment(solver, initial, config)
         for action, completes in ((0, False), (1, True)):
             observation = environment.reset(13)
-            self.assertEqual(observation.scalars[2:4].tolist(), [0.0, 0.0])
+            self.assertEqual(observation.scalars.shape, (OBSERVATION_SCALARS,))
+            self.assertAlmostEqual(observation.scalars[0].item(), 0.0)
             total = 0.0
             for step in range(config.max_steps):
-                self.assertTrue(observation.action_mask.all())
                 result = environment.step(action)
                 total += result.reward
                 if step < config.max_steps - 1:
                     assert result.observation is not None
-                    observation = result.observation
             self.assertIsNone(result.observation)
             self.assertEqual(environment.steps_used, 3)
-            self.assertEqual(environment.late_free_steps, 3)
             self.assertEqual(result.errors is not None, completes)
             cost = 3 * config.step_cost
             if result.errors is None:
@@ -300,25 +297,31 @@ class EnvironmentAndPPOTests(unittest.TestCase):
             else:
                 self.assertAlmostEqual(total, config.progress_reward - result.errors.loss(config) - cost)
 
-    def test_forced_minibatch_leaves_actor_optimizer_state_unchanged(self) -> None:
+    def test_update_policy_updates_actor_and_critic(self) -> None:
         policy = ActorCritic(2, channels=2)
         optimizer = torch.optim.Adam(policy.parameters())
-        config = PPOConfig(epochs=1, minibatch_size=1)
-
-        def roll(action_mask: torch.Tensor) -> Rollout:
-            observation = Observation(torch.randn(4, 3, 3, 3), torch.zeros(OBSERVATION_SCALARS), action_mask)
+        config = PPOConfig(epochs=1, minibatch_size=2)
+        rollouts = []
+        for advantage, ret in ((0.5, 1.0), (-0.5, -1.0)):
+            observation = Observation(torch.randn(4, 3, 3, 3), torch.zeros(OBSERVATION_SCALARS))
             action = torch.tensor([0])
             distribution, _ = policy.act(observation)
-            return Rollout([observation], action, distribution.log_prob(action).detach(),
-                           torch.tensor([0.5]), torch.tensor([10.0]), 0.0)
+            rollouts.append(
+                Rollout(
+                    [observation],
+                    action,
+                    distribution.log_prob(action).detach(),
+                    torch.tensor([advantage]),
+                    torch.tensor([ret]),
+                    0.0,
+                )
+            )
 
-        update_policy(policy, optimizer, [roll(torch.tensor([True, True]))], config)
         actor = policy.actor.weight.detach().clone()
-        actor_step = optimizer.state[policy.actor.weight]["step"].clone()
         critic = policy.critic.weight.detach().clone()
-        update_policy(policy, optimizer, [roll(torch.tensor([True, False]))], config)
-        torch.testing.assert_close(policy.actor.weight, actor, atol=0, rtol=0)
-        torch.testing.assert_close(optimizer.state[policy.actor.weight]["step"], actor_step, atol=0, rtol=0)
+        loss = update_policy(policy, optimizer, rollouts, config)
+        self.assertTrue(math.isfinite(loss))
+        self.assertFalse(torch.equal(policy.actor.weight, actor))
         self.assertFalse(torch.equal(policy.critic.weight, critic))
 
     def test_comparison_recovers_amplitude_and_phase_error(self) -> None:

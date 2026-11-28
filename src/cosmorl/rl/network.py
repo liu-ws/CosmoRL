@@ -173,7 +173,7 @@ class EquivariantConv3d(nn.Module):
 
 
 class ActorCritic(nn.Module):
-    """Translation- and O(3)-invariant Actor-Critic with masked discrete action head."""
+    """Translation- and O(3)-invariant Actor-Critic with discrete action head."""
 
     def __init__(
         self,
@@ -239,13 +239,8 @@ class ActorCritic(nn.Module):
             scalar, polar, axial = next_scalar, next_polar, next_axial
         return scalar, polar, axial
 
-    def forward(
-        self,
-        fields: Tensor,
-        scalars: Tensor,
-        action_mask: Tensor,
-    ) -> tuple[Categorical, Tensor]:
-        """Compute masked action distribution and state-value estimate for a batch of observations."""
+    def forward(self, fields: Tensor, scalars: Tensor) -> tuple[Categorical, Tensor]:
+        """Compute action distribution and state-value estimate for a batch of observations."""
         scalar, polar, axial = self.encode(fields)
         std, mean = torch.std_mean(scalar, dim=_SPATIAL_DIMS, correction=0)
         invariant = torch.cat(
@@ -253,9 +248,8 @@ class ActorCritic(nn.Module):
             dim=-1,
         )
         features = torch.cat((self.shared(invariant), self.context(scalars)), dim=-1)
-        logits = self.actor(features).masked_fill(~action_mask, -torch.inf)
-        return Categorical(logits=logits), self.critic(features).squeeze(-1)
+        return Categorical(logits=self.actor(features)), self.critic(features).squeeze(-1)
 
     def act(self, observation: Observation) -> tuple[Categorical, Tensor]:
         """Evaluate the policy and critic on a single unbatched Observation."""
-        return self(observation.fields[None], observation.scalars[None], observation.action_mask[None])
+        return self(observation.fields[None], observation.scalars[None])

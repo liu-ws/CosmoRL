@@ -1,4 +1,4 @@
-# 策略评估配置（与同预算固定步长基线对比）
+# 策略评估配置（与同步数固定步长基线对比）
 # 运行: cosmorl evaluate -c configs/evaluate.toml
 
 [runtime]

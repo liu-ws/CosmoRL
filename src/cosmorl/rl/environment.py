@@ -1,4 +1,4 @@
-"""Adaptive KDK time-stepping environment with hard budgets or soft step costs."""
+"""Adaptive KDK time-stepping environment with per-step cost penalty."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from ..config import EnvironmentConfig
 from ..physics.cosmology import InitialConditions
 from ..physics.pm import Integrator, ParticleState, fixed_targets
 
-OBSERVATION_SCALARS = 10
+OBSERVATION_SCALARS = 8
 
 
 @dataclass(frozen=True)
@@ -111,11 +111,10 @@ class ObservationScales:
 
 @dataclass(frozen=True)
 class Observation:
-    """Grid-deposited physical fields, global scalar context, and legal action mask."""
+    """Grid-deposited physical fields and global scalar context."""
 
     fields: Tensor
     scalars: Tensor
-    action_mask: Tensor
 
 
 @dataclass(frozen=True)
@@ -152,9 +151,6 @@ class TimeStepEnvironment:
         self.initial_state: ParticleState | None = None
         self.state: ParticleState | None = None
         self.steps_used = 0
-        self.late_free_steps = 0
-        self.last_free_a: float | None = None
-        self.targets: tuple[float | None, ...] = ()
         self._reference_anchor: ParticleState | None = None
         self._reference_index = 0
         self._reference_seed: int | None = None
@@ -204,25 +200,16 @@ class TimeStepEnvironment:
         self._scored_loss = 0.0
         self.state = self.initial_state
         self.steps_used = 0
-        self.late_free_steps = 0
-        self.last_free_a = None
-        self.targets = self.config.legal_targets(self.state.a, self.config.step_limit)
         return self.observe(self.state)
 
     def _momentum_grid(self, state: ParticleState) -> Tensor:
         mesh = self.integrator.mesh
         return mesh.deposit(state.stencil, state.momentum) * (mesh.size**3 / len(state.momentum))
 
-    def _planning_features(self, a: float) -> tuple[float, ...]:
+    def _planning_features(self, a: float) -> tuple[float, float]:
         interval = log(self.config.a_final / a)
         progress = 1.0 - interval / self._log_interval
-        if self.config.step_cost is not None:
-            return progress, interval, 0.0, 0.0
-        available = self.config.budget - self.steps_used
-        max_step = max(self.config.actions)
-        required_step = interval / (max(available, 1) * max_step)
-        slack = (available * max_step - interval) / self._log_interval
-        return progress, interval, required_step, slack
+        return progress, interval
 
     def _physical_features(self, state: ParticleState, fields: Tensor) -> Tensor:
         density = fields[0]
@@ -245,7 +232,7 @@ class TimeStepEnvironment:
         )).clamp_min(1e-12).log().to(fields)
 
     def observe(self, state: ParticleState) -> Observation:
-        """Build the 4-channel (density + momentum) grid observation and action mask."""
+        """Build the 4-channel (density + momentum) grid observation and scalar context."""
         fields = torch.cat((state.delta.unsqueeze(0), self._momentum_grid(state))).float()
         scalars = torch.cat((fields.new_tensor(self._planning_features(state.a)), self._physical_features(state, fields)))
         if self.config.normalize_inputs:
@@ -254,23 +241,23 @@ class TimeStepEnvironment:
             density_rms, momentum_rms = self.observation_scales.at(state.a)
             fields[0].div_(density_rms)
             fields[1:].div_(momentum_rms)
-        action_mask = torch.tensor([target is not None for target in self.targets], device=fields.device)
-        return Observation(fields=fields, scalars=scalars, action_mask=action_mask)
+        return Observation(fields=fields, scalars=scalars)
 
     @torch.no_grad()
     def step(self, action: int) -> Transition:
         """Advance the PM integrator by one selected discrete step size."""
         if self.state is None:
             raise RuntimeError("Reset the environment before stepping.")
-        if not (0 <= action < len(self.targets)) or (target := self.targets[action]) is None:
-            raise ValueError("Action is masked in this state.")
+        if not (0 <= action < len(self.config.actions)):
+            raise ValueError(f"Action index {action} out of range for {len(self.config.actions)} actions.")
 
         a = self.state.a
-        if sum(candidate is not None for candidate in self.targets) > 1:
-            self.last_free_a = a
-            self.late_free_steps += int(a >= 0.5)
+        step_size = self.config.actions[action]
+        remaining_interval = log(self.config.a_final / a)
+        target = self.config.a_final if step_size >= remaining_interval - 1e-12 else a * exp(step_size)
+
         self.steps_used += 1
-        reward = -(self.config.step_cost or 0.0)
+        reward = -self.config.step_cost
         try:
             state = self.integrator.step(self.state, target)
         except FloatingPointError:
@@ -280,11 +267,7 @@ class TimeStepEnvironment:
         if state.a == self.config.a_final:
             return self._finish(reward, self.errors(state))
 
-        remaining = self.config.step_limit - self.steps_used
-        if remaining == 0:
-            return self._finish(reward - self._progress_at(state.a))
-        self.targets = self.config.legal_targets(state.a, remaining)
-        if all(candidate is None for candidate in self.targets):
+        if self.steps_used >= self.config.max_steps:
             return self._finish(reward - self._progress_at(state.a))
 
         self.state = state

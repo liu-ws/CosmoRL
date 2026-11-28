@@ -1,4 +1,4 @@
-"""Generalized Advantage Estimation (GAE) and masked PPO rollout/update routines."""
+"""Generalized Advantage Estimation (GAE) and PPO rollout/update routines."""
 
 from __future__ import annotations
 
@@ -34,7 +34,6 @@ class Rollout:
     advantages: Tensor
     returns: Tensor
     reward: float
-    late_free_steps: int = 0
     successful: bool = True
 
 
@@ -42,12 +41,11 @@ def _collate_observations(
     observations: list[Observation],
     indices: Tensor,
     device: torch.device,
-) -> tuple[Tensor, Tensor, Tensor]:
+) -> tuple[Tensor, Tensor]:
     batch = [observations[i] for i in indices.tolist()]
     return (
         torch.stack([obs.fields for obs in batch]).to(device),
         torch.stack([obs.scalars for obs in batch]).to(device),
-        torch.stack([obs.action_mask for obs in batch]).to(device),
     )
 
 
@@ -73,9 +71,7 @@ def collect_episode(
         action = distribution.sample()
         transition = environment.step(int(action.item()))
         if offload_observations:
-            observations.append(
-                Observation(observation.fields.cpu(), observation.scalars.cpu(), observation.action_mask.cpu())
-            )
+            observations.append(Observation(observation.fields.cpu(), observation.scalars.cpu()))
         else:
             observations.append(observation)
         actions.append(action)
@@ -93,7 +89,6 @@ def collect_episode(
         advantages=advantages,
         returns=advantages + value_tensor,
         reward=sum(rewards),
-        late_free_steps=environment.late_free_steps,
         successful=transition.errors is not None,
     )
 
@@ -112,12 +107,8 @@ def update_policy(
     advantages = torch.cat([rollout.advantages for rollout in rollouts])
     returns = torch.cat([rollout.returns for rollout in rollouts])
 
-    decision_steps = torch.ones(len(observations), dtype=torch.bool, device="cpu")
-    if ppo.decision_steps_only:
-        decision_steps = (torch.stack([obs.action_mask for obs in observations]).sum(dim=-1) > 1).cpu()
-    if not ppo.decision_steps_only or decision_steps.sum().item() > 1:
-        selected = advantages[decision_steps.to(advantages.device)]
-        advantages = (advantages - selected.mean()) / selected.std(correction=0).clamp_min(1e-8)
+    if advantages.numel() > 1:
+        advantages = (advantages - advantages.mean()) / advantages.std(correction=0).clamp_min(1e-8)
 
     clip_low = 1.0 - ppo.clip_ratio
     clip_high = 1.0 + ppo.clip_ratio
@@ -125,21 +116,16 @@ def update_policy(
 
     for _ in range(ppo.epochs):
         for indices in torch.randperm(len(observations)).split(ppo.minibatch_size):
-            fields, scalars, masks = _collate_observations(observations, indices, actions.device)
-            distribution, values = policy(fields, scalars, masks)
+            fields, scalars = _collate_observations(observations, indices, actions.device)
+            distribution, values = policy(fields, scalars)
             critic_loss = (values - returns[indices]).square().mean()
-            loss = ppo.value_coef * critic_loss
-
-            selected = decision_steps[indices]
-            if selected.any():
-                selected = selected.to(actions.device)
-                ratios = (distribution.log_prob(actions[indices]) - old_log_prob[indices])[selected].exp()
-                batch_adv = advantages[indices][selected]
-                actor_loss = -torch.minimum(
-                    ratios * batch_adv,
-                    ratios.clamp(clip_low, clip_high) * batch_adv,
-                ).mean()
-                loss = loss + actor_loss - ppo.entropy_coef * distribution.entropy()[selected].mean()
+            ratios = (distribution.log_prob(actions[indices]) - old_log_prob[indices]).exp()
+            batch_adv = advantages[indices]
+            actor_loss = -torch.minimum(
+                ratios * batch_adv,
+                ratios.clamp(clip_low, clip_high) * batch_adv,
+            ).mean()
+            loss = actor_loss + ppo.value_coef * critic_loss - ppo.entropy_coef * distribution.entropy().mean()
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -156,7 +142,7 @@ def evaluate_episode(
     policy: ActorCritic,
     seed: int,
 ) -> Transition:
-    """Evaluate a trained policy greedily (argmax over legal logits) on a given seed."""
+    """Evaluate a trained policy greedily (argmax over logits) on a given seed."""
     observation = environment.reset(seed)
     while True:
         distribution, _ = policy.act(observation)

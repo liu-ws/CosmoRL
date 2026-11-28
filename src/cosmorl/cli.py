@@ -71,11 +71,7 @@ def _print_config_summary(config: ExperimentConfig, source: Path) -> None:
     sim = config.simulation
     env = config.environment
     pol = config.policy
-    step_control = (
-        f"budget={env.budget}"
-        if env.step_cost is None
-        else f"step_cost={env.step_cost:g}, max_steps={env.max_steps}"
-    )
+    step_control = f"step_cost={env.step_cost:g}, max_steps={env.max_steps}"
     print(f"Configuration valid: {source}")
     print(
         f"  runtime:    device={config.runtime.device}, threads={config.runtime.threads}\n"
@@ -125,7 +121,7 @@ def _run_train(config: ExperimentConfig) -> int:
         on_update=lambda m: print(
             f"update={m.update} reward={m.mean_reward:.6g} "
             f"mean_pm_steps={m.mean_pm_steps:g} ppo_loss={m.ppo_loss:.6g} "
-            f"mean_late_free_steps={m.mean_late_free_steps:.3g} failure_rate={m.failure_rate:.3g}",
+            f"failure_rate={m.failure_rate:.3g}",
             flush=True,
         ),
     )
@@ -140,7 +136,6 @@ def _run_evaluate(config: ExperimentConfig) -> int:
     for item in result.episodes:
         print(
             f"seed={item.seed} policy pm_steps={item.policy_steps} "
-            f"late_free_steps={item.late_free_steps} last_free_a={item.last_free_a} "
             f"{_format_errors(item.policy_errors, result.environment)}"
         )
         print(
